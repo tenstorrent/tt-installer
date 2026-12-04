@@ -214,6 +214,95 @@ _arg_install_forge_container=off
 disable_unused_container_runtime
 [[ "${_arg_install_container_runtime}" = none ]]
 
+# --- container images: per-architecture repos and availability ---
+# No network in unit tests: the probe is skipped, so verdicts stay "unknown"
+# and only the architecture retargeting is exercised.
+export TTIS_SKIP_IMAGE_PROBE=1
+
+[[ "$(TT_INSTALLER_ARCH=x86_64 container_image_arch)" = amd64 ]]
+[[ "$(TT_INSTALLER_ARCH=amd64 container_image_arch)" = amd64 ]]
+[[ "$(TT_INSTALLER_ARCH=aarch64 container_image_arch)" = arm64 ]]
+[[ "$(TT_INSTALLER_ARCH=arm64 container_image_arch)" = arm64 ]]
+[[ "$(TT_INSTALLER_ARCH=riscv64 container_image_arch)" = riscv64 ]]
+[[ -z "$(TT_INSTALLER_ARCH=ppc64le container_image_arch)" ]]
+
+# Default image URLs are retargeted at the host architecture.
+for pair in "x86_64 amd64" "aarch64 arm64" "riscv64 riscv64"; do
+	read -r host_arch image_arch <<< "${pair}"
+	CONTAINER_IMAGE_VERDICTS_RESOLVED=0
+	_arg_metalium_image_url="${METALIUM_IMAGE_URL_DEFAULT}"
+	METALIUM_MODELS_IMAGE_URL="${METALIUM_MODELS_IMAGE_URL_DEFAULT}"
+	_arg_install_metalium_container=on
+	_arg_install_metalium_models_container=on
+	_arg_install_forge_container=on
+	TT_INSTALLER_ARCH="${host_arch}" resolve_container_images
+	[[ "${_arg_metalium_image_url}" = *"-release-${image_arch}" ]]
+	[[ "${METALIUM_MODELS_IMAGE_URL}" = *"-release-models-${image_arch}" ]]
+	# An unknown verdict must never turn an image off.
+	[[ "${_arg_install_metalium_container}" = on ]]
+	[[ "${_arg_install_metalium_models_container}" = on ]]
+	[[ "${_arg_install_forge_container}" = on ]]
+done
+
+# An image named on the command line is left exactly as given.
+CONTAINER_IMAGE_VERDICTS_RESOLVED=0
+_arg_metalium_image_url="registry.example.com/my/metalium"
+TT_INSTALLER_ARCH=riscv64 resolve_container_images
+[[ "${_arg_metalium_image_url}" = "registry.example.com/my/metalium" ]]
+
+# An architecture with no naming convention drops everything.
+CONTAINER_IMAGE_VERDICTS_RESOLVED=0
+_arg_metalium_image_url="${METALIUM_IMAGE_URL_DEFAULT}"
+_arg_install_metalium_container=on
+_arg_install_metalium_models_container=on
+_arg_install_forge_container=on
+_arg_install_container_runtime=auto
+TT_INSTALLER_ARCH=ppc64le resolve_container_images
+[[ "${_arg_install_metalium_container}" = off ]]
+[[ "${_arg_install_metalium_models_container}" = off ]]
+[[ "${_arg_install_forge_container}" = off ]]
+TT_INSTALLER_ARCH=ppc64le disable_unused_container_runtime
+[[ "${_arg_install_container_runtime}" = none ]]
+
+# A definite "no" turns that image off and keeps the others, and the prompts
+# never offer it. These globals are read by functions sourced from the
+# generated script, not by this test.
+# shellcheck disable=SC2034
+CONTAINER_IMAGE_VERDICTS_RESOLVED=1
+METALIUM_IMAGE_AVAILABLE=yes
+METALIUM_MODELS_IMAGE_AVAILABLE=no
+FORGE_IMAGE_AVAILABLE=no
+_arg_install_metalium_container=on
+_arg_install_metalium_models_container=on
+_arg_install_forge_container=on
+TT_INSTALLER_ARCH=riscv64 resolve_container_images
+[[ "${_arg_install_metalium_container}" = on ]]
+[[ "${_arg_install_metalium_models_container}" = off ]]
+[[ "${_arg_install_forge_container}" = off ]]
+
+_arg_mode_non_interactive=off
+_arg_install_metalium_models_container=on
+_arg_install_forge_container=on
+get_forge_container_choice
+[[ "${_arg_install_forge_container}" = off ]]
+
+# Everything unavailable: no prompt at all, and no runtime.
+METALIUM_IMAGE_AVAILABLE=no
+_arg_install_metalium_container=on
+_arg_install_metalium_models_container=on
+get_metalium_container_choice
+[[ "${_arg_install_metalium_container}" = off ]]
+[[ "${_arg_install_metalium_models_container}" = off ]]
+
+# Leave the verdicts as the installer's own defaults for the tests below.
+# shellcheck disable=SC2034
+METALIUM_IMAGE_AVAILABLE=unknown
+# shellcheck disable=SC2034
+METALIUM_MODELS_IMAGE_AVAILABLE=unknown
+# shellcheck disable=SC2034
+FORGE_IMAGE_AVAILABLE=unknown
+_arg_mode_non_interactive=on
+
 # --- render_install_plan: deterministic preview ---
 # shellcheck disable=SC2034
 declare DISTRO_ID=ubuntu VERSION_ID=24.04 PKG_MANAGER=apt-get
