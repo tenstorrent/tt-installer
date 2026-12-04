@@ -344,6 +344,41 @@ resolve_base_packages() {
 	esac
 }
 
+# Ubuntu and Debian package rustup without configuring a toolchain, so cargo
+# stays unusable until a default is set. Source builds need it whenever a
+# dependency publishes no wheel for this platform, such as pyluwen on riscv64.
+#
+# rustup's default host triple is not always one Rust ships a host toolchain
+# for. Ubuntu 26.04 on riscv64 reports riscv64a23-unknown-linux-gnu, which the
+# release channel carries as a rust-std cross target only, with no rustc and no
+# cargo, so `rustup default stable` fails there. Fall back to the nearest
+# triple that does carry a compiler.
+configure_rust_toolchain() {
+	command -v rustup > /dev/null 2>&1 || return 0
+	# A working cargo is all this needs. On distros that package real cargo and
+	# rustc rather than rustup shims, that is already true.
+	cargo --version > /dev/null 2>&1 && return 0
+
+	log "Configuring a default Rust toolchain"
+	if rustup default stable > /dev/null 2>&1; then
+		return 0
+	fi
+
+	local fallback=""
+	case "$(uname -m)" in
+		riscv64) fallback="stable-riscv64gc-unknown-linux-gnu" ;;
+	esac
+	if [[ -n "${fallback}" ]] && rustup default "${fallback}" > /dev/null 2>&1; then
+		warn "rustup's default host triple ships no upstream toolchain; using ${fallback}"
+		return 0
+	fi
+
+	warn "Could not configure a Rust toolchain. Installing a package with no wheel"
+	warn "for this platform will fail when cargo is needed to build it."
+	warn "Set one by hand, for example: rustup default stable"
+	return 0
+}
+
 # Build the package registry from the single package map and imported extras.
 build_package_registry() {
 	declare -gA package_registry=()
@@ -380,10 +415,12 @@ resolve_package_actions() {
 				fi
 				;;
 			python)
-				if [[ -z "${version}" ]]; then
-					PYTHON_PACKAGES+=("${pkg}")
-				else
+				if [[ -n "${version}" ]]; then
 					PYTHON_PACKAGES+=("${pkg}==${version}")
+				elif [[ -n "${TTIS_PYTHON_MINIMUMS[${pkg}]:-}" ]]; then
+					PYTHON_PACKAGES+=("${pkg}>=${TTIS_PYTHON_MINIMUMS[${pkg}]}")
+				else
+					PYTHON_PACKAGES+=("${pkg}")
 				fi
 				;;
 		esac
@@ -1720,6 +1757,8 @@ main() {
 		warn "rustc and cargo cannot be automatically installed on Debian. Ensure the latest versions are installed before continuing."
 		warn "If you are unsure how to do this, use rustup: https://rustup.rs/"
 	fi
+
+	configure_rust_toolchain
 
 	# Get Metalium container installation choice
 	get_metalium_container_choice
