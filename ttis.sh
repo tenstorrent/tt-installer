@@ -54,6 +54,18 @@ readonly -a TTIS_PACKAGE_MAP=(
 	"tt-flash|python|_arg_install_tt_flash|_arg_flash_version"
 )
 
+# Minimum versions for Python packages installed without an explicit pin.
+#
+# Without a floor, a resolver that cannot satisfy the current release walks
+# back through older ones until something installs, and reports success. On
+# riscv64, where no tt-umd wheel is published, bare `tt-smi` resolves to 3.1.1:
+# it predates the v5.0.0 floor the Blackhole install docs state, and it crashes
+# on startup importing pkg_resources. A floor turns that into a resolution
+# error that names the dependency actually missing.
+declare -rA TTIS_PYTHON_MINIMUMS=(
+	["tt-smi"]="5.0.0"
+)
+
 # Populated by ttis_import with extra (non-core) packages from a .ttis file.
 # install.m4 appends these into package_registry after the normal build.
 # Format per entry: "pkg_name|install_flag|version|pkg_type"

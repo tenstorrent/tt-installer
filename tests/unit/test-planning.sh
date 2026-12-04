@@ -139,7 +139,10 @@ build_package_registry
 resolve_package_actions
 [[ "${SYSTEM_PACKAGES[*]}" = *"sfpi"* ]]
 [[ "${SYSTEM_PACKAGES[*]}" != *"tenstorrent-dkms"* ]]
-[[ "${PYTHON_PACKAGES[*]}" = *"tt-smi"* ]]
+# An unpinned package with a TTIS_PYTHON_MINIMUMS entry carries its floor, so
+# the resolver reports a conflict instead of walking back to a release that
+# predates the hardware.
+[[ "${PYTHON_PACKAGES[*]}" = *"tt-smi>=${TTIS_PYTHON_MINIMUMS[tt-smi]}"* ]]
 [[ "${PYTHON_PACKAGES[*]}" != *"tt-flash"* ]]
 [[ "${SYSTEM_PACKAGES[*]}" = "$(printf '%s\n' "${SYSTEM_PACKAGES[@]}" | LC_ALL=C sort | paste -sd ' ' -)" ]]
 [[ "${PYTHON_PACKAGES[*]}" = "$(printf '%s\n' "${PYTHON_PACKAGES[@]}" | LC_ALL=C sort | paste -sd ' ' -)" ]]
