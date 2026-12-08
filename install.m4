@@ -1735,7 +1735,6 @@ main() {
 
 	# Python package installation preference
 	get_python_choice
-	install_tt_repos
 
 	# Install container runtime if requested.
 	# CONTAINER_PULL_PREFIX prefixes image pulls done during this run. Docker is
@@ -1785,6 +1784,20 @@ main() {
 			fi
 		done
 		system_packages=("${system_packages[@]}")
+	fi
+
+	# Only now, once the plan is known, add the Tenstorrent package repository -
+	# and only if something is going to be installed from it. Adding it
+	# unconditionally leaves a live apt source behind on a run that asked for
+	# none of its packages (--no-install-kmd --no-install-hugepages
+	# --no-install-sfpi), and tenstorrent-dkms is arch "all", so a later routine
+	# `apt upgrade` can replace a hand-built or patched KMD with the published
+	# one. The repository is not needed for anything else: base packages and the
+	# container runtime come from the distro.
+	if [[ ${#system_packages[@]} -gt 0 || ${#system_downgrade_packages[@]} -gt 0 ]]; then
+		install_tt_repos
+	else
+		log "No Tenstorrent system packages requested; not adding the package repository"
 	fi
 
 	# 3. Act on the lists
