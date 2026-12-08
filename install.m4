@@ -153,7 +153,12 @@ NC='\033[0m' # No Color
 # Pinned installer-golden-versions release tag. Bump here to adopt a new golden
 # matrix; the Golden Matrix CI workflow reads this value out of install.m4.
 readonly TTIS_GOLDEN_VERSIONS_TAG="v7.0.0"
-readonly METALIUM_MODELS_IMAGE_URL="ghcr.io/tenstorrent/tt-metal/tt-metalium-ubuntu-22.04-release-models-amd64"
+# Tenstorrent publishes one image repo per architecture, distinguished by the
+# suffix. These hold the amd64 names as published; resolve_container_images()
+# retargets them at the host's architecture, so nothing below is readonly.
+readonly METALIUM_IMAGE_URL_DEFAULT="ghcr.io/tenstorrent/tt-metal/tt-metalium-ubuntu-22.04-release-amd64"
+readonly METALIUM_MODELS_IMAGE_URL_DEFAULT="ghcr.io/tenstorrent/tt-metal/tt-metalium-ubuntu-22.04-release-models-amd64"
+METALIUM_MODELS_IMAGE_URL="${METALIUM_MODELS_IMAGE_URL_DEFAULT}"
 readonly METALIUM_MODELS_IMAGE_TAG="latest-rc"
 
 # Pinned uv release and the SHA-256 of that release's uv-installer.sh. The
@@ -396,7 +401,197 @@ resolve_package_actions() {
 	fi
 }
 
+# Docker names architectures differently from uname, and the Tenstorrent image
+# repos follow Docker: one repo per architecture, distinguished by the suffix.
+# Empty means an architecture those repos have no naming convention for, which
+# resolve_container_images() treats as "no images at all".
+container_image_arch() {
+	case "${TT_INSTALLER_ARCH:-$(uname -m)}" in
+		x86_64 | amd64) printf '%s' "amd64" ;;
+		aarch64 | arm64) printf '%s' "arm64" ;;
+		riscv64) printf '%s' "riscv64" ;;
+		*) printf '%s' "" ;;
+	esac
+}
+
+# Ask the registry whether a reference carries a manifest for a platform.
+#   0  it does
+#   1  the registry answered, and it does not
+#   2  could not tell
+#
+# Case 2 is deliberately broad: no curl or jq, no network, a registry other than
+# ghcr.io, an auth-gated repo. The caller carries on in that case, because
+# refusing to install over a failed metadata lookup would be worse than letting
+# the pull fail on its own. Only a definitive answer turns an image off.
+container_image_has_platform() {
+	local ref="$1" want_arch="$2"
+	local repo tag token accept manifest media code body cfg
+
+	[[ "${ref}" == ghcr.io/* ]] || return 2
+	command -v curl > /dev/null 2>&1 || return 2
+	command -v jq > /dev/null 2>&1 || return 2
+
+	repo="${ref#ghcr.io/}"
+	tag="latest"
+	if [[ "${repo}" == *:* ]]; then
+		tag="${repo##*:}"
+		repo="${repo%:*}"
+	fi
+
+	# ghcr refuses a pull token for a package that does not exist, with the same
+	# 403 it uses for a private one. Tenstorrent's images are public, so for
+	# those that refusal means "not published"; elsewhere it stays a maybe,
+	# since the user may well have credentials.
+	body=$(mktemp)
+	code=$(curl -sSL --max-time 10 -o "${body}" -w '%{http_code}' \
+		"https://ghcr.io/token?scope=repository:${repo}:pull" 2> /dev/null) || { rm -f "${body}"; return 2; }
+	token=$(jq -r '.token // empty' < "${body}" 2> /dev/null); rm -f "${body}"
+	if [[ "${code}" = "401" || "${code}" = "403" ]]; then
+		[[ "${repo}" == tenstorrent/* ]] && return 1
+		return 2
+	fi
+	[[ "${code}" = "200" && -n "${token}" ]] || return 2
+
+	accept="application/vnd.oci.image.index.v1+json"
+	accept="${accept},application/vnd.docker.distribution.manifest.list.v2+json"
+	accept="${accept},application/vnd.oci.image.manifest.v1+json"
+	accept="${accept},application/vnd.docker.distribution.manifest.v2+json"
+
+	body=$(mktemp)
+	code=$(curl -sSL --max-time 15 -o "${body}" -w '%{http_code}' \
+		-H "Authorization: Bearer ${token}" -H "Accept: ${accept}" \
+		"https://ghcr.io/v2/${repo}/manifests/${tag}" 2> /dev/null) || { rm -f "${body}"; return 2; }
+	manifest=$(cat "${body}" 2> /dev/null); rm -f "${body}"
+	# ghcr hides whether a package exists: an anonymous pull of one that was
+	# never published answers 403, exactly as a private one does. Tenstorrent's
+	# own images are public, so for those 401/403 means "not published". For any
+	# other repo it stays a maybe, since the user may well have credentials.
+	case "${code}" in
+		200) ;;
+		404) return 1 ;;
+		401 | 403)
+			[[ "${repo}" == tenstorrent/* ]] && return 1
+			return 2
+			;;
+		*) return 2 ;;
+	esac
+
+	media=$(jq -r '.mediaType // empty' <<< "${manifest}" 2> /dev/null) || return 2
+	case "${media}" in
+		*index* | *manifest.list*)
+			jq -e --arg a "${want_arch}" \
+				'[.manifests[]? | select(.platform.os == "linux" and .platform.architecture == $a)] | length > 0' \
+				<<< "${manifest}" > /dev/null 2>&1 && return 0
+			return 1
+			;;
+	esac
+
+	# A single manifest states no platform; its config blob does.
+	cfg=$(jq -r '.config.digest // empty' <<< "${manifest}" 2> /dev/null)
+	[[ -n "${cfg}" ]] || return 2
+	curl -fsSL --max-time 15 -H "Authorization: Bearer ${token}" \
+		"https://ghcr.io/v2/${repo}/blobs/${cfg}" 2> /dev/null \
+		| jq -e --arg a "${want_arch}" '.architecture == $a' > /dev/null 2>&1 && return 0
+	return 1
+}
+
+# Probe verdicts, cached because resolve_container_images() runs both before the
+# prompts and again when the runtime is settled. "unknown" is the safe value:
+# it changes nothing.
+CONTAINER_IMAGE_VERDICTS_RESOLVED=0
+METALIUM_IMAGE_AVAILABLE="unknown"
+METALIUM_MODELS_IMAGE_AVAILABLE="unknown"
+FORGE_IMAGE_AVAILABLE="unknown"
+
+container_image_verdict() {
+	local rc=0
+	container_image_has_platform "$1" "$2" || rc=$?
+	case "${rc}" in
+		0) printf '%s' "yes" ;;
+		1) printf '%s' "no" ;;
+		*) printf '%s' "unknown" ;;
+	esac
+}
+
+# Point the per-architecture image repos at this host, then drop any image the
+# registry says has nothing for it.
+#
+# Left alone this fails late and inconsistently: a manifest list stops the pull
+# with "no matching manifest for linux/<arch>", while a bare amd64 manifest
+# pulls happily and fails at exec time -- in both cases after the user has
+# answered two prompts and had a container runtime installed to hold images that
+# cannot run. Deciding here means a runtime is only installed for images that
+# exist, and an architecture needs no change to this script once its images are
+# published.
+#
+# All three images are probed regardless of their current setting, because the
+# prompts that follow can still turn Models or Forge on.
+resolve_container_images() {
+	local arch unavailable=()
+	arch=$(container_image_arch)
+
+	if [[ -z "${arch}" ]]; then
+		if [[ "${_arg_install_metalium_container}" = "on" \
+			|| "${_arg_install_metalium_models_container}" = "on" \
+			|| "${_arg_install_forge_container}" = "on" ]]; then
+			warn "Unknown architecture ${TT_INSTALLER_ARCH:-$(uname -m)}; skipping all container images."
+		fi
+		METALIUM_IMAGE_AVAILABLE="no"
+		METALIUM_MODELS_IMAGE_AVAILABLE="no"
+		FORGE_IMAGE_AVAILABLE="no"
+		CONTAINER_IMAGE_VERDICTS_RESOLVED=1
+		_arg_install_metalium_container="off"
+		_arg_install_metalium_models_container="off"
+		_arg_install_forge_container="off"
+		return 0
+	fi
+
+	# An image named on the command line is taken as given; only the defaults
+	# carry the architecture suffix this retargets.
+	if [[ "${_arg_metalium_image_url}" = "${METALIUM_IMAGE_URL_DEFAULT}" ]]; then
+		_arg_metalium_image_url="${METALIUM_IMAGE_URL_DEFAULT%-amd64}-${arch}"
+	fi
+	if [[ "${METALIUM_MODELS_IMAGE_URL}" = "${METALIUM_MODELS_IMAGE_URL_DEFAULT}" ]]; then
+		METALIUM_MODELS_IMAGE_URL="${METALIUM_MODELS_IMAGE_URL_DEFAULT%-amd64}-${arch}"
+	fi
+	# tt-xla-slim is one repo for every architecture, so it is not renamed; it
+	# only has to become a multi-architecture manifest list upstream.
+
+	if [[ "${CONTAINER_IMAGE_VERDICTS_RESOLVED}" = "0" && "${TTIS_SKIP_IMAGE_PROBE:-0}" != "1" ]]; then
+		METALIUM_IMAGE_AVAILABLE=$(container_image_verdict \
+			"${_arg_metalium_image_url}:${_arg_metalium_image_tag}" "${arch}")
+		METALIUM_MODELS_IMAGE_AVAILABLE=$(container_image_verdict \
+			"${METALIUM_MODELS_IMAGE_URL}:${METALIUM_MODELS_IMAGE_TAG}" "${arch}")
+		FORGE_IMAGE_AVAILABLE=$(container_image_verdict \
+			"${_arg_forge_image_url}:${_arg_forge_image_tag}" "${arch}")
+		CONTAINER_IMAGE_VERDICTS_RESOLVED=1
+	fi
+
+	# Only a definite "no" turns anything off; "unknown" leaves the pull to
+	# speak for itself.
+	if [[ "${METALIUM_IMAGE_AVAILABLE}" = "no" ]]; then
+		[[ "${_arg_install_metalium_container}" = "on" ]] && unavailable+=("Metalium")
+		_arg_install_metalium_container="off"
+	fi
+	if [[ "${METALIUM_MODELS_IMAGE_AVAILABLE}" = "no" ]]; then
+		[[ "${_arg_install_metalium_models_container}" = "on" ]] && unavailable+=("Metalium Models")
+		_arg_install_metalium_models_container="off"
+	fi
+	if [[ "${FORGE_IMAGE_AVAILABLE}" = "no" ]]; then
+		[[ "${_arg_install_forge_container}" = "on" ]] && unavailable+=("Forge")
+		_arg_install_forge_container="off"
+	fi
+
+	if [[ ${#unavailable[@]} -gt 0 ]]; then
+		local list
+		list=$(printf '%s, ' "${unavailable[@]}")
+		warn "No linux/${arch} image is published for: ${list%, }. Skipping."
+	fi
+	return 0
+}
+
 disable_unused_container_runtime() {
+	resolve_container_images
 	if [[ "${_arg_install_metalium_container}" = "off" \
 		&& "${_arg_install_metalium_models_container}" = "off" \
 		&& "${_arg_install_forge_container}" = "off" ]]; then
@@ -970,6 +1165,16 @@ EOF
 }
 
 get_metalium_container_choice() {
+	# Nothing to ask about an image that is not published for this host.
+	if [[ "${METALIUM_IMAGE_AVAILABLE}" = "no" ]]; then
+		_arg_install_metalium_container="off"
+	fi
+	if [[ "${METALIUM_MODELS_IMAGE_AVAILABLE}" = "no" ]]; then
+		_arg_install_metalium_models_container="off"
+	fi
+	if [[ "${METALIUM_IMAGE_AVAILABLE}" = "no" && "${METALIUM_MODELS_IMAGE_AVAILABLE}" = "no" ]]; then
+		return
+	fi
 	# In non-interactive mode, use the provided arguments
 	if [[ "${_arg_mode_non_interactive}" = "on" ]]; then
 		log "Non-interactive mode, using Metalium container installation preference: ${_arg_install_metalium_container}"
@@ -977,7 +1182,9 @@ get_metalium_container_choice() {
 		return
 	fi
 	# Only ask if a container runtime is installed or will be installed
-	if [[ "${_arg_install_container_runtime}" != "none" ]] || check_container_runtime_installed; then
+	if [[ "${METALIUM_IMAGE_AVAILABLE}" = "no" ]]; then
+		: # not published for this architecture; already off
+	elif [[ "${_arg_install_container_runtime}" != "none" ]] || check_container_runtime_installed; then
 		# Interactive mode - allow override
 		log "Would you like to install the TT-Metalium slim container?"
 		log "This container is appropriate if you only need to use TT-NN"
@@ -992,7 +1199,9 @@ get_metalium_container_choice() {
 		warn "Container runtime is not and will not be installed, skipping Metalium container installation"
 	fi
 	# Only ask if a container runtime is installed or will be installed
-	if [[ "${_arg_install_container_runtime}" != "none" ]] || check_container_runtime_installed; then
+	if [[ "${METALIUM_MODELS_IMAGE_AVAILABLE}" = "no" ]]; then
+		: # not published for this architecture; already off
+	elif [[ "${_arg_install_container_runtime}" != "none" ]] || check_container_runtime_installed; then
 		# Interactive mode - allow override
 		log "Would you like to install the TT-Metalium Model Demos container?"
 		log "This container is best for users who need more TT-Metalium functionality, such as running prebuilt models, but it's large (8GB)"
@@ -1067,6 +1276,10 @@ EOF
 }
 
 get_forge_container_choice() {
+	if [[ "${FORGE_IMAGE_AVAILABLE}" = "no" ]]; then
+		_arg_install_forge_container="off"
+		return
+	fi
 	# In non-interactive mode, use the provided arguments
 	if [[ "${_arg_mode_non_interactive}" = "on" ]]; then
 		log "Non-interactive mode, using Forge container installation preference: ${_arg_install_forge_container}"
@@ -1721,6 +1934,10 @@ main() {
 		warn "If you are unsure how to do this, use rustup: https://rustup.rs/"
 	fi
 
+	# Settle this before the prompts: on an architecture with no published image
+	# there is nothing to offer and no reason to install a container runtime.
+	resolve_container_images
+
 	# Get Metalium container installation choice
 	get_metalium_container_choice
 
@@ -1967,6 +2184,8 @@ main() {
 if [[ "${INSTALLER_SOURCE_ONLY}" = "1" ]]; then
 	export -f normalize_options resolve_base_packages build_package_registry \
 		resolve_package_actions disable_unused_container_runtime \
+		resolve_container_images container_image_arch \
+		container_image_has_platform \
 		resolve_container_runtime resolve_firmware_action \
 		render_install_plan render_qb2_fix_plan qb2_legacy_iso_install \
 		qb2_hello_world_fix_needed qb2_upgrade_prompt_fix_needed
