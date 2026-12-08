@@ -144,6 +144,30 @@ resolve_package_actions
 [[ "${SYSTEM_PACKAGES[*]}" = "$(printf '%s\n' "${SYSTEM_PACKAGES[@]}" | LC_ALL=C sort | paste -sd ' ' -)" ]]
 [[ "${PYTHON_PACKAGES[*]}" = "$(printf '%s\n' "${PYTHON_PACKAGES[@]}" | LC_ALL=C sort | paste -sd ' ' -)" ]]
 
+# --- resolve_package_actions: nothing to take from the TT repository ---
+# With every system package declined, SYSTEM_PACKAGES is empty. main() keys the
+# package repository off exactly that, so no apt source or yum repo is written
+# on such a run - it would otherwise sit there and let a later `apt upgrade`
+# replace a hand-managed tenstorrent-dkms, which is arch "all".
+_arg_install_kmd=off
+_arg_install_hugepages=off
+_arg_install_sfpi=off
+_arg_install_tt_smi=on
+_arg_install_tt_flash=on
+build_package_registry
+resolve_package_actions
+[[ "${#SYSTEM_PACKAGES[@]}" -eq 0 ]]
+[[ "${#PYTHON_PACKAGES[@]}" -gt 0 ]]
+_arg_install_sfpi=on
+build_package_registry
+resolve_package_actions
+[[ "${#SYSTEM_PACKAGES[@]}" -gt 0 ]]
+_arg_install_sfpi=off
+_arg_install_hugepages=on
+build_package_registry
+resolve_package_actions
+[[ "${SYSTEM_PACKAGES[*]}" = *"tenstorrent-tools"* ]]
+
 # --- resolve_container_runtime: stubbed environments ---
 docker_bin=$(mktemp -d)
 cat > "${docker_bin}/docker" <<'STUB'
