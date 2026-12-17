@@ -26,8 +26,8 @@ Running `tt-smi` launches the interface where you can see your hardware status a
 ## Full List of Functions
 tt-installer performs the following actions on your system:
 1. Installs base packages the software stack depends on
-2. Adds Tenstorrent package repositories to your package manager
-3. Installs Tenstorrent software from the package repositories, including:
+2. Adds the Tenstorrent package repository (Cloudsmith, `https://dl.cloudsmith.io/public/tenstorrent/main/`) to your package manager. It replaces the `ppa.tenstorrent.com` source that older versions of the installer added.
+3. Installs Tenstorrent software from the package repository, including:
    - Kernel-Mode Driver (KMD)
    - System tools and HugePages configuration
    - Python packages (tt-flash, tt-smi, etc.)

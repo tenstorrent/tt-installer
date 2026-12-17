@@ -255,4 +255,31 @@ CONTAINER_CLI=""
 plan=$(TT_INSTALLER_ARCH=x86_64 TT_INSTALLER_KERNEL=6.0.0-test render_install_plan)
 [[ "${plan}" == *"Metalium image: ghcr.io/tenstorrent/tt-metal:latest (disabled)"* ]]
 
+# Package source: Cloudsmith tenstorrent/main, never the old ppa.tenstorrent.com.
+cs_url="https://dl.cloudsmith.io/public/tenstorrent/main"
+cs_key="${cs_url}/gpg.A10C91B6048E337B.key"
+cs_deb="deb [signed-by=/etc/apt/keyrings/tenstorrent-main.asc] ${cs_url}/deb"
+[[ "$(DISTRO_ID=ubuntu VERSION_CODENAME=noble tt_pkg_source)" = "${cs_deb}/ubuntu noble main" ]]
+[[ "$(DISTRO_ID=ubuntu VERSION_CODENAME=jammy tt_pkg_source)" = "${cs_deb}/ubuntu jammy main" ]]
+[[ "$(DISTRO_ID=debian VERSION_CODENAME=trixie tt_pkg_source)" = "${cs_deb}/debian trixie main" ]]
+# Unknown codenames fall back to the newest known suite, with a warning on stderr.
+[[ "$(DISTRO_ID=ubuntu VERSION_CODENAME=resolute tt_pkg_source 2>/dev/null)" = "${cs_deb}/ubuntu noble main" ]]
+[[ "$(DISTRO_ID=ubuntu VERSION_CODENAME=resolute tt_pkg_source 2>&1 >/dev/null)" = *"no 'resolute' suite, using 'noble'"* ]]
+[[ "$(DISTRO_ID=debian VERSION_CODENAME=forky tt_pkg_source 2>/dev/null)" = "${cs_deb}/debian trixie main" ]]
+repo=$(DISTRO_ID=fedora VERSION_ID=43 tt_pkg_source)
+[[ "${repo}" == *"baseurl=${cs_url}/rpm/fedora/43/\$basearch"* ]]
+[[ "${repo}" == *"baseurl=${cs_url}/rpm/fedora/43/noarch"* ]]
+[[ "$(grep -c "^gpgkey=${cs_key}$" <<< "${repo}")" = 2 ]]
+[[ "$(grep -c "^gpgcheck=1$" <<< "${repo}")" = 2 ]]
+[[ "$(grep -c "^repo_gpgcheck=1$" <<< "${repo}")" = 2 ]]
+repo=$(DISTRO_ID=rhel VERSION_ID=9.4 tt_pkg_source)
+[[ "${repo}" == *"baseurl=${cs_url}/rpm/el/9/\$basearch"* ]]
+[[ "${repo}" == *"baseurl=${cs_url}/rpm/el/9/noarch"* ]]
+for distro in ubuntu debian fedora rhel centos; do
+	[[ "$(DISTRO_ID="${distro}" VERSION_ID=43 VERSION_CODENAME=noble tt_pkg_source 2>&1)" != *"ppa.tenstorrent.com"* ]]
+done
+rc=0
+DISTRO_ID=arch tt_pkg_source > /dev/null || rc=$?
+[[ "${rc}" -ne 0 ]]
+
 echo -e "\033[0;32mTests passed!\033[0m"
