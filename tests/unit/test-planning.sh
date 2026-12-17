@@ -255,4 +255,51 @@ CONTAINER_CLI=""
 plan=$(TT_INSTALLER_ARCH=x86_64 TT_INSTALLER_KERNEL=6.0.0-test render_install_plan)
 [[ "${plan}" == *"Metalium image: ghcr.io/tenstorrent/tt-metal:latest (disabled)"* ]]
 
+# --- package repo URLs ---
+[[ "${TT_REPO_BASE_URL}" = https://pkgs.tenstorrent.com ]]
+[[ "$(tt_repo_apt_url ubuntu)" = https://pkgs.tenstorrent.com/ubuntu/ ]]
+[[ "$(tt_repo_rpm_url)" = https://pkgs.tenstorrent.com/fedora ]]
+[[ "$(TT_INSTALLER_REPO_BASE_URL=https://staging.example/tt/ bash -c \
+	"INSTALLER_SOURCE_ONLY=1 source '${INSTALLER}'; echo \"\${TT_REPO_BASE_URL} \${TT_REPO_KEY_URL}\"")" \
+	= "https://staging.example/tt https://staging.example/tt/tt-pkg-key.asc" ]]
+
+# --- migrate_legacy_tt_repos: retire ppa.tenstorrent.com entries ---
+# shellcheck disable=SC2317
+sudo() { "$@"; }
+repo_root=$(mktemp -d)
+mkdir -p "${repo_root}/etc/apt/sources.list.d" "${repo_root}/etc/yum.repos.d"
+legacy_deb="deb [signed-by=/etc/apt/keyrings/tt-pkg-key.asc] https://ppa.tenstorrent.com/ubuntu/ noble main"
+other_deb="deb http://archive.ubuntu.com/ubuntu noble main"
+printf '%s\n' "${other_deb}" "${legacy_deb}" > "${repo_root}/etc/apt/sources.list"
+printf '%s\n' "${legacy_deb}" > "${repo_root}/etc/apt/sources.list.d/tenstorrent.list"
+printf '%s\n' "${legacy_deb}" "# ${legacy_deb}" > "${repo_root}/etc/apt/sources.list.d/manual-tt.list"
+printf '%s\n' "${other_deb}" > "${repo_root}/etc/apt/sources.list.d/other.list"
+printf '%s\n' "Types: deb" "URIs: https://ppa.tenstorrent.com/ubuntu/" "Suites: noble" \
+	> "${repo_root}/etc/apt/sources.list.d/tt.sources"
+printf '%s\n' "[tt-old]" "baseurl=https://ppa.tenstorrent.com/fedora" > "${repo_root}/etc/yum.repos.d/tt-old.repo"
+printf '%s\n' "[Tenstorrent]" "baseurl=https://ppa.tenstorrent.com/fedora" > "${repo_root}/etc/yum.repos.d/tenstorrent.repo"
+printf '%s\n' "[fedora]" "baseurl=https://example.org/fedora" > "${repo_root}/etc/yum.repos.d/fedora.repo"
+
+migrate_out=$(migrate_legacy_tt_repos "${repo_root}")
+[[ "${migrate_out}" == *"now served from https://pkgs.tenstorrent.com"* ]]
+active() { grep -vE '^[[:space:]]*#' "$1"; }
+# Legacy lines are commented out, unrelated lines survive, and a backup is kept
+[[ "$(active "${repo_root}/etc/apt/sources.list")" = "${other_deb}" ]]
+grep -qF "${legacy_deb}" "${repo_root}/etc/apt/sources.list.bak"
+[[ -z "$(active "${repo_root}/etc/apt/sources.list.d/manual-tt.list")" ]]
+[[ "$(wc -l < "${repo_root}/etc/apt/sources.list.d/manual-tt.list")" -eq 2 ]]
+# Untouched: unrelated sources, and the installer-managed files that
+# install_tt_repos rewrites itself
+[[ ! -e "${repo_root}/etc/apt/sources.list.d/other.list.bak" ]]
+[[ "$(cat "${repo_root}/etc/apt/sources.list.d/tenstorrent.list")" = "${legacy_deb}" ]]
+[[ -f "${repo_root}/etc/yum.repos.d/tenstorrent.repo" ]]
+[[ -f "${repo_root}/etc/yum.repos.d/fedora.repo" ]]
+# Stanza-style files are set aside whole
+[[ ! -e "${repo_root}/etc/apt/sources.list.d/tt.sources" && -f "${repo_root}/etc/apt/sources.list.d/tt.sources.bak" ]]
+[[ ! -e "${repo_root}/etc/yum.repos.d/tt-old.repo" && -f "${repo_root}/etc/yum.repos.d/tt-old.repo.bak" ]]
+# Idempotent: a second run finds nothing to do
+[[ -z "$(migrate_legacy_tt_repos "${repo_root}")" ]]
+rm -rf -- "${repo_root}"
+unset -f sudo active
+
 echo -e "\033[0;32mTests passed!\033[0m"

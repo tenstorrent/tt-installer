@@ -106,6 +106,19 @@ fi
 PIPX_ENSUREPATH_EXTRAS="${TT_PIPX_ENSUREPATH_EXTRAS:- }"
 PIPX_INSTALL_EXTRAS="${TT_PIPX_INSTALL_EXTRAS:- }"
 
+# Tenstorrent package repositories. Hosted on Cloudsmith and reached through
+# pkgs.tenstorrent.com; this replaces the self-hosted ppa.tenstorrent.com.
+# DRAFT: the Cloudsmith repos are not live and the final URL layout is not
+# settled. Everything that depends on it lives here and in tt_repo_apt_url /
+# tt_repo_rpm_url below; the two overrides let a build be pointed at a
+# staging repo (e.g. a dl.cloudsmith.io URL) before DNS is cut over.
+TT_REPO_BASE_URL="${TT_INSTALLER_REPO_BASE_URL:-https://pkgs.tenstorrent.com}"
+TT_REPO_BASE_URL="${TT_REPO_BASE_URL%/}"
+TT_REPO_KEY_URL="${TT_INSTALLER_REPO_KEY_URL:-${TT_REPO_BASE_URL}/tt-pkg-key.asc}"
+# The retired self-hosted repo, as an extended regex. Package manager entries
+# that still point here are retired by migrate_legacy_tt_repos.
+TT_REPO_LEGACY_HOST_RE='ppa\.tenstorrent\.com'
+
 # ========================= Main Script =========================
 
 # A source-only load is used by the unit tests. It must not create a temporary
@@ -1214,22 +1227,79 @@ tt_apt_suite () {
 			echo "${suite}" ;;
 		ubuntu:*)
 			# stderr, not warn(): stdout would pollute the command substitution
-			echo "[WARNING] ppa.tenstorrent.com publishes no '${suite}' suite, using 'noble'" >&2
+			echo "[WARNING] The Tenstorrent apt repo publishes no '${suite}' suite, using 'noble'" >&2
 			echo "noble" ;;
 		debian:*)
-			echo "[WARNING] ppa.tenstorrent.com publishes no '${suite}' suite, using 'trixie'" >&2
+			echo "[WARNING] The Tenstorrent apt repo publishes no '${suite}' suite, using 'trixie'" >&2
 			echo "trixie" ;;
 		*)
 			echo "${suite}" ;;
 	esac
 }
 
+# URL layout of the package repos under TT_REPO_BASE_URL.
+# DRAFT: mirrors the ppa.tenstorrent.com layout until the Cloudsmith paths are
+# known (Cloudsmith's native layout is deb/<distro> and
+# rpm/<distro>/<releasever>/<basearch>).
+tt_repo_apt_url () {
+	# $1: ubuntu | debian
+	echo "${TT_REPO_BASE_URL}/${1}/"
+}
+
+tt_repo_rpm_url () {
+	echo "${TT_REPO_BASE_URL}/fedora"
+}
+
+migrate_legacy_tt_repos () {
+	# Retire package manager entries that still point at the old self-hosted
+	# repo, so the entry install_tt_repos writes is the only Tenstorrent source.
+	# The installer's own files (tenstorrent.list, tenstorrent.repo) are skipped:
+	# install_tt_repos rewrites them wholesale. This catches everything else,
+	# e.g. entries added by hand from old docs.
+	#
+	# Entries are disabled, not rewritten to the new host: the new repo's path
+	# layout and signing key are not guaranteed to match the old one's, and a
+	# rewritten entry would duplicate tenstorrent.list anyway. Every change
+	# leaves a .bak copy, which apt and dnf both ignore.
+	#
+	# $1: optional filesystem root prefix (tests)
+	local root="${1:-}"
+	local legacy="://${TT_REPO_LEGACY_HOST_RE}"
+	local file migrated=0
+
+	# One-line-style apt sources: comment out just the matching lines
+	for file in "${root}/etc/apt/sources.list" "${root}"/etc/apt/sources.list.d/*.list; do
+		[[ -f "${file}" ]] || continue
+		[[ "${file}" = "${root}/etc/apt/sources.list.d/tenstorrent.list" ]] && continue
+		sudo grep -qE "^[[:space:]]*deb(-src)?[[:space:]].*${legacy}" "${file}" || continue
+		sudo sed -i.bak -E "/^[[:space:]]*deb(-src)?[[:space:]].*${legacy//\//\\/}/ s/^/# tt-installer: superseded by tenstorrent.list: /" "${file}"
+		warn "Disabled ppa.tenstorrent.com entries in ${file} (backup: ${file}.bak)"
+		migrated=1
+	done
+
+	# deb822 apt sources and dnf/yum repo files: these are multi-line stanzas,
+	# so set the whole file aside
+	for file in "${root}"/etc/apt/sources.list.d/*.sources "${root}"/etc/yum.repos.d/*.repo; do
+		[[ -f "${file}" ]] || continue
+		[[ "${file}" = "${root}/etc/yum.repos.d/tenstorrent.repo" ]] && continue
+		sudo grep -qE "^[^#]*${legacy}" "${file}" || continue
+		sudo mv -f "${file}" "${file}.bak"
+		warn "Disabled ${file}, which pointed at ppa.tenstorrent.com (moved to ${file}.bak)"
+		migrated=1
+	done
+
+	if [[ "${migrated}" = "1" ]]; then
+		log "Tenstorrent packages are now served from ${TT_REPO_BASE_URL}"
+	fi
+}
+
 install_tt_repos () {
 	log "Installing TT repositories to your distribution package manager"
+	migrate_legacy_tt_repos ""
 	case "${DISTRO_ID}" in
-		"ubuntu")
+		"ubuntu"|"debian")
 			# Add the apt listing
-			echo "deb [signed-by=/etc/apt/keyrings/tt-pkg-key.asc] https://ppa.tenstorrent.com/ubuntu/ $( tt_apt_suite ubuntu ) main" | sudo tee /etc/apt/sources.list.d/tenstorrent.list > /dev/null
+			echo "deb [signed-by=/etc/apt/keyrings/tt-pkg-key.asc] $( tt_repo_apt_url "${DISTRO_ID}" ) $( tt_apt_suite "${DISTRO_ID}" ) main" | sudo tee /etc/apt/sources.list.d/tenstorrent.list > /dev/null
 
 			# Setup the keyring
 			sudo mkdir -p /etc/apt/keyrings; sudo chmod 755 /etc/apt/keyrings
@@ -1237,44 +1307,22 @@ install_tt_repos () {
 			# Download the key. Use curl, not wget: when wget's stdin is a tty and
 			# the terminal's foreground process group shifts mid-download, it
 			# assumes it was backgrounded and dumps its output to ./wget-log.
-			sudo curl -fsSL -o /etc/apt/keyrings/tt-pkg-key.asc https://ppa.tenstorrent.com/tt-pkg-key.asc
+			sudo curl -fsSL -o /etc/apt/keyrings/tt-pkg-key.asc "${TT_REPO_KEY_URL}"
 
 			apt_get update
 			;;
-		"debian")
-			# Add the apt listing
-			echo "deb [signed-by=/etc/apt/keyrings/tt-pkg-key.asc] https://ppa.tenstorrent.com/debian/ $( tt_apt_suite debian ) main" | sudo tee /etc/apt/sources.list.d/tenstorrent.list > /dev/null
-
-			# Setup the keyring
-			sudo mkdir -p /etc/apt/keyrings; sudo chmod 755 /etc/apt/keyrings
-
-			# Download the key. Use curl, not wget: when wget's stdin is a tty and
-			# the terminal's foreground process group shifts mid-download, it
-			# assumes it was backgrounded and dumps its output to ./wget-log.
-			sudo curl -fsSL -o /etc/apt/keyrings/tt-pkg-key.asc https://ppa.tenstorrent.com/tt-pkg-key.asc
-
-			apt_get update
-			;;
-		"fedora")
-			sudo bash -c 'cat > /etc/yum.repos.d/tenstorrent.repo << EOF
+		"fedora"|"rhel"|"centos")
+			if [[ "${DISTRO_ID}" != "fedora" ]]; then
+				warn "RHEL and CentOS are not officially supported. Using Fedora repos."
+			fi
+			sudo tee /etc/yum.repos.d/tenstorrent.repo > /dev/null << EOF
 [Tenstorrent]
 name=Tenstorrent
-baseurl=https://ppa.tenstorrent.com/fedora
+baseurl=$( tt_repo_rpm_url )
 enabled=1
 gpgcheck=1
-gpgkey=http://ppa.tenstorrent.com/tt-pkg-key.asc
-EOF'
-			;;
-		"rhel"|"centos")
-			warn "RHEL and CentOS are not officially supported. Using Fedora repos."
-			sudo bash -c 'cat > /etc/yum.repos.d/tenstorrent.repo << EOF
-[Tenstorrent]
-name=Tenstorrent
-baseurl=https://ppa.tenstorrent.com/fedora
-enabled=1
-gpgcheck=1
-gpgkey=http://ppa.tenstorrent.com/tt-pkg-key.asc
-EOF'
+gpgkey=${TT_REPO_KEY_URL}
+EOF
 			;;
 		*)
 			error_exit "Unsupported distro: ${DISTRO_ID}"
