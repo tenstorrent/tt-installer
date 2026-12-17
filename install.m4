@@ -1213,8 +1213,9 @@ tt_apt_suite () {
 	# Map the host codename (VERSION_CODENAME, set by detect_distro) to a suite
 	# the Tenstorrent apt repo is known to serve (ubuntu: jammy, noble; debian:
 	# trixie). Other codenames (e.g. Ubuntu 26.04 "resolute", #128, or the
-	# codename of a derivative) fall back to the newest known suite instead of
-	# writing a dead apt source: the repo answers 404 for codenames it does not know.
+	# codename of a derivative) fall back to the newest known suite. The repo
+	# serves the codenames of real releases, but answers 404 for a codename it
+	# does not know (for example a derivative's), which would be a dead apt source.
 	# ponytail: hardcoded suite lists; refresh when the repo adds suites.
 	local suite="${VERSION_CODENAME:-}"
 	case "${1}:${suite}" in
@@ -1265,8 +1266,45 @@ gpgkey=${TT_PKG_KEY_URL}
 EOF
 }
 
+# True when file ${1} is a non-empty ASCII-armored OpenPGP public key, so an
+# empty body or an HTML error page served with HTTP 200 is not installed as a key.
+tt_key_file_ok () {
+	[[ -s "${1}" ]] && grep -q -- "-----BEGIN PGP PUBLIC KEY BLOCK-----" "${1}"
+}
+
+# Print each apt source file (from the files given after ${1}) that has an
+# active entry for URL ${1}: a one-line "deb" entry that is not commented out,
+# or a deb822 stanza whose URIs field has the URL and that has no "Enabled: no".
+tt_active_apt_sources () {
+	local url="${1}" file
+	shift
+	for file in "$@"; do
+		[[ -f "${file}" ]] || continue
+		case "${file}" in
+			*.sources)
+				awk -v u="${url}" 'BEGIN { RS = "" } {
+					n = split($0, line, "\n"); uri = 0; off = 0
+					for (i = 1; i <= n; i++) {
+						l = tolower(line[i])
+						if (l ~ /^uris:/ && index(line[i], u)) uri = 1
+						if (l ~ /^enabled:[ \t]*no/) off = 1
+					}
+					if (uri && !off) found = 1
+				} END { exit !found }' "${file}" && echo "${file}"
+				;;
+			*)
+				awk -v u="${url}" '$1 == "deb" && index($0, u) { found = 1 } END { exit !found }' "${file}" \
+					&& echo "${file}"
+				;;
+		esac
+	done
+	return 0
+}
+
 install_tt_repos () {
 	log "Installing TT repositories to your distribution package manager"
+	local apt_sources=(/etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources)
+	local key_tmp
 	local apt_list="/etc/apt/sources.list.d/tenstorrent.list"
 	local legacy_list="off"
 	local other_sources stale_sources
@@ -1281,8 +1319,7 @@ install_tt_repos () {
 			# If another file already has this repo (for example from Cloudsmith's
 			# setup.deb.sh), use that file: apt refuses two sources for one URL
 			# that name different signed-by keys.
-			other_sources=$( grep -rlsF --include="*.list" --include="*.sources" "${TT_PKG_REPO_URL}/deb" \
-				/etc/apt/sources.list /etc/apt/sources.list.d/ | grep -vxF "${apt_list}" || true )
+			other_sources=$( tt_active_apt_sources "${TT_PKG_REPO_URL}/deb" "${apt_sources[@]}" | grep -vxF "${apt_list}" || true )
 			if [[ -n "${other_sources}" ]]; then
 				log "The Tenstorrent package repository is already set up in: ${other_sources//$'\n'/ }"
 				sudo rm -f "${apt_list}"
@@ -1290,10 +1327,18 @@ install_tt_repos () {
 				# Setup the keyring
 				sudo mkdir -p /etc/apt/keyrings; sudo chmod 755 /etc/apt/keyrings
 
-				# Download the key. Use curl, not wget: when wget's stdin is a tty and
-				# the terminal's foreground process group shifts mid-download, it
-				# assumes it was backgrounded and dumps its output to ./wget-log.
-				sudo curl -fsSL -o "${TT_APT_KEYRING}" "${TT_PKG_KEY_URL}"
+				# Download the key to a temp file and install it only if it is a key,
+				# so a bad download never replaces a working key. Use curl, not wget:
+				# when wget's stdin is a tty and the terminal's foreground process
+				# group shifts mid-download, it assumes it was backgrounded and dumps
+				# its output to ./wget-log.
+				key_tmp=$( mktemp "${WORKDIR}/tenstorrent-key.XXXXXX" )
+				if ! curl -fsSL -o "${key_tmp}" "${TT_PKG_KEY_URL}" || ! tt_key_file_ok "${key_tmp}"; then
+					rm -f "${key_tmp}"
+					error_exit "Could not download a valid signing key from ${TT_PKG_KEY_URL}. ${TT_APT_KEYRING} and the apt sources were not changed."
+				fi
+				sudo install -m 644 "${key_tmp}" "${TT_APT_KEYRING}"
+				rm -f "${key_tmp}"
 
 				# Add the apt listing
 				tt_pkg_source | sudo tee "${apt_list}" > /dev/null
@@ -1307,8 +1352,7 @@ install_tt_repos () {
 				sudo rm -f "${TT_LEGACY_APT_KEYRING}"
 			fi
 
-			stale_sources=$( grep -rlsF --include="*.list" --include="*.sources" "ppa.tenstorrent.com" \
-				/etc/apt/sources.list /etc/apt/sources.list.d/ || true )
+			stale_sources=$( tt_active_apt_sources "ppa.tenstorrent.com" "${apt_sources[@]}" )
 			if [[ -n "${stale_sources}" ]]; then
 				warn "Other apt sources still use ppa.tenstorrent.com, which this installer no longer uses: ${stale_sources//$'\n'/ }"
 			fi
@@ -1320,6 +1364,7 @@ install_tt_repos () {
 				warn "RHEL and CentOS are not officially supported. Using the Enterprise Linux (el) repos."
 			fi
 			# This replaces the ppa.tenstorrent.com repo that older installers wrote to the same file.
+			# dnf fetches the key from gpgkey and refuses to import a bad one.
 			tt_pkg_source | sudo tee /etc/yum.repos.d/tenstorrent.repo > /dev/null
 			;;
 		*)
@@ -2019,7 +2064,7 @@ if [[ "${INSTALLER_SOURCE_ONLY}" = "1" ]]; then
 		resolve_container_runtime resolve_firmware_action \
 		render_install_plan render_qb2_fix_plan qb2_legacy_iso_install \
 		qb2_hello_world_fix_needed qb2_upgrade_prompt_fix_needed \
-		tt_apt_suite tt_pkg_source
+		tt_apt_suite tt_pkg_source tt_key_file_ok tt_active_apt_sources
 fi
 
 # Start installation unless the generated script is being sourced by a test.

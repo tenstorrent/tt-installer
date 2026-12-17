@@ -282,4 +282,64 @@ rc=0
 DISTRO_ID=arch tt_pkg_source > /dev/null || rc=$?
 [[ "${rc}" -ne 0 ]]
 
+# Key check: only a non-empty ASCII-armored public key is accepted.
+apt_tmp=$(mktemp -d)
+printf '%s\n' "-----BEGIN PGP PUBLIC KEY BLOCK-----" "" "mQGNBGk" "-----END PGP PUBLIC KEY BLOCK-----" > "${apt_tmp}/good.asc"
+: > "${apt_tmp}/empty.asc"
+printf '%s\n' "<!DOCTYPE html>" "<html><body>Not Found</body></html>" > "${apt_tmp}/page.html"
+tt_key_file_ok "${apt_tmp}/good.asc"
+for bad in empty.asc page.html missing.asc; do
+	rc=0
+	tt_key_file_ok "${apt_tmp}/${bad}" || rc=$?
+	[[ "${rc}" -ne 0 ]]
+done
+
+# Source detection: only active one-line entries and enabled deb822 stanzas count.
+cat > "${apt_tmp}/active.list" << EOF
+deb [signed-by=/usr/share/keyrings/tenstorrent-main-archive-keyring.gpg] ${cs_url}/deb/ubuntu noble main
+EOF
+cat > "${apt_tmp}/commented.list" << EOF
+# deb [signed-by=/etc/apt/keyrings/tenstorrent-main.asc] ${cs_url}/deb/ubuntu noble main
+#deb ${cs_url}/deb/ubuntu noble main
+deb-src ${cs_url}/deb/ubuntu noble main
+EOF
+cat > "${apt_tmp}/enabled.sources" << EOF
+Types: deb
+URIs: http://archive.ubuntu.com/ubuntu
+Suites: noble
+Components: main
+
+Types: deb
+URIs: ${cs_url}/deb/ubuntu
+Suites: noble
+Components: main
+Signed-By: /etc/apt/keyrings/tenstorrent-main.asc
+EOF
+cat > "${apt_tmp}/disabled.sources" << EOF
+Types: deb
+URIs: ${cs_url}/deb/ubuntu
+Suites: noble
+Components: main
+Enabled: no
+
+Types: deb
+URIs: http://archive.ubuntu.com/ubuntu
+Suites: noble
+Components: main
+EOF
+cat > "${apt_tmp}/commented.sources" << EOF
+# Types: deb
+# URIs: ${cs_url}/deb/ubuntu
+# Suites: noble
+EOF
+[[ "$(tt_active_apt_sources "${cs_url}/deb" "${apt_tmp}/active.list")" = "${apt_tmp}/active.list" ]]
+[[ "$(tt_active_apt_sources "${cs_url}/deb" "${apt_tmp}/enabled.sources")" = "${apt_tmp}/enabled.sources" ]]
+[[ -z "$(tt_active_apt_sources "${cs_url}/deb" "${apt_tmp}/commented.list")" ]]
+[[ -z "$(tt_active_apt_sources "${cs_url}/deb" "${apt_tmp}/disabled.sources")" ]]
+[[ -z "$(tt_active_apt_sources "${cs_url}/deb" "${apt_tmp}/commented.sources")" ]]
+[[ -z "$(tt_active_apt_sources "${cs_url}/deb" "${apt_tmp}/missing.list" "${apt_tmp}/*.sources-none")" ]]
+[[ "$(tt_active_apt_sources "${cs_url}/deb" "${apt_tmp}/commented.list" "${apt_tmp}/active.list" \
+	"${apt_tmp}/disabled.sources" "${apt_tmp}/enabled.sources" | wc -l)" -eq 2 ]]
+rm -rf "${apt_tmp}"
+
 echo -e "\033[0;32mTests passed!\033[0m"
