@@ -255,4 +255,91 @@ CONTAINER_CLI=""
 plan=$(TT_INSTALLER_ARCH=x86_64 TT_INSTALLER_KERNEL=6.0.0-test render_install_plan)
 [[ "${plan}" == *"Metalium image: ghcr.io/tenstorrent/tt-metal:latest (disabled)"* ]]
 
+# Package source: Cloudsmith tenstorrent/main, never the old ppa.tenstorrent.com.
+cs_url="https://dl.cloudsmith.io/public/tenstorrent/main"
+cs_key="${cs_url}/gpg.A10C91B6048E337B.key"
+cs_deb="deb [signed-by=/etc/apt/keyrings/tenstorrent-main.asc] ${cs_url}/deb"
+[[ "$(DISTRO_ID=ubuntu VERSION_CODENAME=noble tt_pkg_source)" = "${cs_deb}/ubuntu noble main" ]]
+[[ "$(DISTRO_ID=ubuntu VERSION_CODENAME=jammy tt_pkg_source)" = "${cs_deb}/ubuntu jammy main" ]]
+[[ "$(DISTRO_ID=debian VERSION_CODENAME=trixie tt_pkg_source)" = "${cs_deb}/debian trixie main" ]]
+# Unknown codenames fall back to the newest known suite, with a warning on stderr.
+[[ "$(DISTRO_ID=ubuntu VERSION_CODENAME=resolute tt_pkg_source 2>/dev/null)" = "${cs_deb}/ubuntu noble main" ]]
+[[ "$(DISTRO_ID=ubuntu VERSION_CODENAME=resolute tt_pkg_source 2>&1 >/dev/null)" = *"no 'resolute' suite, using 'noble'"* ]]
+[[ "$(DISTRO_ID=debian VERSION_CODENAME=forky tt_pkg_source 2>/dev/null)" = "${cs_deb}/debian trixie main" ]]
+repo=$(DISTRO_ID=fedora VERSION_ID=43 tt_pkg_source)
+[[ "${repo}" == *"baseurl=${cs_url}/rpm/fedora/43/\$basearch"* ]]
+[[ "${repo}" == *"baseurl=${cs_url}/rpm/fedora/43/noarch"* ]]
+[[ "$(grep -c "^gpgkey=${cs_key}$" <<< "${repo}")" = 2 ]]
+[[ "$(grep -c "^gpgcheck=1$" <<< "${repo}")" = 2 ]]
+[[ "$(grep -c "^repo_gpgcheck=1$" <<< "${repo}")" = 2 ]]
+repo=$(DISTRO_ID=rhel VERSION_ID=9.4 tt_pkg_source)
+[[ "${repo}" == *"baseurl=${cs_url}/rpm/el/9/\$basearch"* ]]
+[[ "${repo}" == *"baseurl=${cs_url}/rpm/el/9/noarch"* ]]
+for distro in ubuntu debian fedora rhel centos; do
+	[[ "$(DISTRO_ID="${distro}" VERSION_ID=43 VERSION_CODENAME=noble tt_pkg_source 2>&1)" != *"ppa.tenstorrent.com"* ]]
+done
+rc=0
+DISTRO_ID=arch tt_pkg_source > /dev/null || rc=$?
+[[ "${rc}" -ne 0 ]]
+
+# Key check: only a non-empty ASCII-armored public key is accepted.
+apt_tmp=$(mktemp -d)
+printf '%s\n' "-----BEGIN PGP PUBLIC KEY BLOCK-----" "" "mQGNBGk" "-----END PGP PUBLIC KEY BLOCK-----" > "${apt_tmp}/good.asc"
+: > "${apt_tmp}/empty.asc"
+printf '%s\n' "<!DOCTYPE html>" "<html><body>Not Found</body></html>" > "${apt_tmp}/page.html"
+tt_key_file_ok "${apt_tmp}/good.asc"
+for bad in empty.asc page.html missing.asc; do
+	rc=0
+	tt_key_file_ok "${apt_tmp}/${bad}" || rc=$?
+	[[ "${rc}" -ne 0 ]]
+done
+
+# Source detection: only active one-line entries and enabled deb822 stanzas count.
+cat > "${apt_tmp}/active.list" << EOF
+deb [signed-by=/usr/share/keyrings/tenstorrent-main-archive-keyring.gpg] ${cs_url}/deb/ubuntu noble main
+EOF
+cat > "${apt_tmp}/commented.list" << EOF
+# deb [signed-by=/etc/apt/keyrings/tenstorrent-main.asc] ${cs_url}/deb/ubuntu noble main
+#deb ${cs_url}/deb/ubuntu noble main
+deb-src ${cs_url}/deb/ubuntu noble main
+EOF
+cat > "${apt_tmp}/enabled.sources" << EOF
+Types: deb
+URIs: http://archive.ubuntu.com/ubuntu
+Suites: noble
+Components: main
+
+Types: deb
+URIs: ${cs_url}/deb/ubuntu
+Suites: noble
+Components: main
+Signed-By: /etc/apt/keyrings/tenstorrent-main.asc
+EOF
+cat > "${apt_tmp}/disabled.sources" << EOF
+Types: deb
+URIs: ${cs_url}/deb/ubuntu
+Suites: noble
+Components: main
+Enabled: no
+
+Types: deb
+URIs: http://archive.ubuntu.com/ubuntu
+Suites: noble
+Components: main
+EOF
+cat > "${apt_tmp}/commented.sources" << EOF
+# Types: deb
+# URIs: ${cs_url}/deb/ubuntu
+# Suites: noble
+EOF
+[[ "$(tt_active_apt_sources "${cs_url}/deb" "${apt_tmp}/active.list")" = "${apt_tmp}/active.list" ]]
+[[ "$(tt_active_apt_sources "${cs_url}/deb" "${apt_tmp}/enabled.sources")" = "${apt_tmp}/enabled.sources" ]]
+[[ -z "$(tt_active_apt_sources "${cs_url}/deb" "${apt_tmp}/commented.list")" ]]
+[[ -z "$(tt_active_apt_sources "${cs_url}/deb" "${apt_tmp}/disabled.sources")" ]]
+[[ -z "$(tt_active_apt_sources "${cs_url}/deb" "${apt_tmp}/commented.sources")" ]]
+[[ -z "$(tt_active_apt_sources "${cs_url}/deb" "${apt_tmp}/missing.list" "${apt_tmp}/*.sources-none")" ]]
+[[ "$(tt_active_apt_sources "${cs_url}/deb" "${apt_tmp}/commented.list" "${apt_tmp}/active.list" \
+	"${apt_tmp}/disabled.sources" "${apt_tmp}/enabled.sources" | wc -l)" -eq 2 ]]
+rm -rf "${apt_tmp}"
+
 echo -e "\033[0;32mTests passed!\033[0m"
