@@ -170,6 +170,23 @@ pinned version is below the installed one through `dnf downgrade` (dnf's
 
 Note that the installer requires superuser (sudo) permisssions to install packages, add DKMS modules, and configure hugepages.
 
+### Package repositories
+Tenstorrent system packages are served from `pkgs.tenstorrent.com`, which
+replaces the older `ppa.tenstorrent.com`. The installer writes its repository
+entry to `/etc/apt/sources.list.d/tenstorrent.list` (Ubuntu/Debian) or
+`/etc/yum.repos.d/tenstorrent.repo` (Fedora) and refreshes the signing key on
+every run, so re-running the installer is all it takes to move a system to the
+new repository.
+
+Any other package source still pointing at `ppa.tenstorrent.com` is disabled
+during the run so it cannot shadow or conflict with the new entry: matching
+lines in apt `.list` files are commented out, and deb822 `.sources` or dnf
+`.repo` files are moved aside. A `.bak` copy is left next to each file changed.
+
+To install from a different repository (for example a staging repo), set
+`TT_INSTALLER_REPO_BASE_URL`, and `TT_INSTALLER_REPO_KEY_URL` if its signing
+key is not at `<base URL>/tt-pkg-key.asc`.
+
 ### Verifying release assets
 
 Every release asset (`install.sh`, `ttis.sh`, `SHA256SUMS`) is published with a
