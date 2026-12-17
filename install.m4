@@ -115,6 +115,9 @@ PIPX_INSTALL_EXTRAS="${TT_PIPX_INSTALL_EXTRAS:- }"
 TT_REPO_BASE_URL="${TT_INSTALLER_REPO_BASE_URL:-https://pkgs.tenstorrent.com}"
 TT_REPO_BASE_URL="${TT_REPO_BASE_URL%/}"
 TT_REPO_KEY_URL="${TT_INSTALLER_REPO_KEY_URL:-${TT_REPO_BASE_URL}/tt-pkg-key.asc}"
+# The retired self-hosted repo, as an extended regex. Package manager entries
+# that still point here are retired by migrate_legacy_tt_repos.
+TT_REPO_LEGACY_HOST_RE='ppa\.tenstorrent\.com'
 
 # ========================= Main Script =========================
 
@@ -1244,8 +1247,52 @@ tt_repo_rpm_url () {
 	echo "${TT_REPO_BASE_URL}/fedora"
 }
 
+migrate_legacy_tt_repos () {
+	# Retire package manager entries that still point at the old self-hosted
+	# repo, so the entry install_tt_repos writes is the only Tenstorrent source.
+	# The installer's own files (tenstorrent.list, tenstorrent.repo) are skipped:
+	# install_tt_repos rewrites them wholesale. This catches everything else,
+	# e.g. entries added by hand from old docs.
+	#
+	# Entries are disabled, not rewritten to the new host: the new repo's path
+	# layout and signing key are not guaranteed to match the old one's, and a
+	# rewritten entry would duplicate tenstorrent.list anyway. Every change
+	# leaves a .bak copy, which apt and dnf both ignore.
+	#
+	# $1: optional filesystem root prefix (tests)
+	local root="${1:-}"
+	local legacy="://${TT_REPO_LEGACY_HOST_RE}"
+	local file migrated=0
+
+	# One-line-style apt sources: comment out just the matching lines
+	for file in "${root}/etc/apt/sources.list" "${root}"/etc/apt/sources.list.d/*.list; do
+		[[ -f "${file}" ]] || continue
+		[[ "${file}" = "${root}/etc/apt/sources.list.d/tenstorrent.list" ]] && continue
+		sudo grep -qE "^[[:space:]]*deb(-src)?[[:space:]].*${legacy}" "${file}" || continue
+		sudo sed -i.bak -E "/^[[:space:]]*deb(-src)?[[:space:]].*${legacy//\//\\/}/ s/^/# tt-installer: superseded by tenstorrent.list: /" "${file}"
+		warn "Disabled ppa.tenstorrent.com entries in ${file} (backup: ${file}.bak)"
+		migrated=1
+	done
+
+	# deb822 apt sources and dnf/yum repo files: these are multi-line stanzas,
+	# so set the whole file aside
+	for file in "${root}"/etc/apt/sources.list.d/*.sources "${root}"/etc/yum.repos.d/*.repo; do
+		[[ -f "${file}" ]] || continue
+		[[ "${file}" = "${root}/etc/yum.repos.d/tenstorrent.repo" ]] && continue
+		sudo grep -qE "^[^#]*${legacy}" "${file}" || continue
+		sudo mv -f "${file}" "${file}.bak"
+		warn "Disabled ${file}, which pointed at ppa.tenstorrent.com (moved to ${file}.bak)"
+		migrated=1
+	done
+
+	if [[ "${migrated}" = "1" ]]; then
+		log "Tenstorrent packages are now served from ${TT_REPO_BASE_URL}"
+	fi
+}
+
 install_tt_repos () {
 	log "Installing TT repositories to your distribution package manager"
+	migrate_legacy_tt_repos ""
 	case "${DISTRO_ID}" in
 		"ubuntu"|"debian")
 			# Add the apt listing
