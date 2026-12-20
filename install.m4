@@ -522,24 +522,54 @@ version_at_least() {
 	[[ "$(printf '%s\n%s\n' "${2}" "${1}" | sort -V | head -n 1)" = "${2}" ]]
 }
 
-# Fetch the golden .ttis schema for this distro from the pinned
-# tt-sw-manifest release. The release publishes one asset per
-# distro/version named "<distro_id>-<version_id>.ttis", so we download that file
-# directly. On success, sets GOLDEN_SCHEMA_FILE to its path and returns 0.
-# Returns non-zero (with a warning) if no matching asset exists (HTTP error) —
-# callers fall back to rolling versions. Requires detect_distro to have run.
-fetch_golden_schema() {
-	local asset="${DISTRO_ID}-${VERSION_ID}.ttis"
-	local dest="${WORKDIR}/${asset}"
-	local url="https://github.com/tenstorrent/tt-sw-manifest/releases/download/${TTIS_GOLDEN_VERSIONS_TAG}/${asset}"
+# The architecture the golden schema assets are named for. tt-sw-manifest's pins
+# are not architecture-independent — sfpi ships a separate build per architecture
+# — so it publishes one asset per distro *and* architecture. Empty when uname
+# reports something the manifests do not name.
+golden_schema_arch() {
+	case "${TT_INSTALLER_ARCH:-$(uname -m)}" in
+		x86_64 | amd64) printf '%s' "amd64" ;;
+		aarch64 | arm64) printf '%s' "arm64" ;;
+		riscv64) printf '%s' "riscv64" ;;
+		*) printf '%s' "" ;;
+	esac
+}
 
-	if ! curl -fsSL "${url}" -o "${dest}"; then
-		warn "No golden versions file for ${DISTRO_ID} ${VERSION_ID} in release ${TTIS_GOLDEN_VERSIONS_TAG}"
-		return 1
+# Fetch the golden .ttis schema for this distro from the pinned
+# tt-sw-manifest release. The release publishes one asset per distro/version and
+# architecture, named "<distro_id>-<version_id>-<arch>.ttis", plus an unqualified
+# "<distro_id>-<version_id>.ttis" that is an alias for the amd64 one.
+# On success, sets GOLDEN_SCHEMA_FILE to its path and returns 0. Returns non-zero
+# (with a warning) if no matching asset exists (HTTP error) — callers fall back to
+# rolling versions. Requires detect_distro to have run.
+fetch_golden_schema() {
+	local base="${DISTRO_ID}-${VERSION_ID}"
+	local arch
+	arch="$(golden_schema_arch)"
+
+	local candidates=()
+	[[ -n "${arch}" ]] && candidates+=("${base}-${arch}.ttis")
+	# Only amd64 may use the unqualified alias. On another architecture a missing
+	# asset means there is no manifest for this host, and taking amd64's would
+	# silently pin packages that are not installable here — sfpi above all. An
+	# architecture we cannot name has nothing else to try, so it keeps the old
+	# behaviour.
+	if [[ "${arch}" = amd64 || -z "${arch}" ]]; then
+		candidates+=("${base}.ttis")
 	fi
 
-	GOLDEN_SCHEMA_FILE="${dest}"
-	return 0
+	local asset dest url
+	for asset in "${candidates[@]}"; do
+		dest="${WORKDIR}/${asset}"
+		url="https://github.com/tenstorrent/tt-sw-manifest/releases/download/${TTIS_GOLDEN_VERSIONS_TAG}/${asset}"
+		if curl -fsSL "${url}" -o "${dest}"; then
+			GOLDEN_SCHEMA_FILE="${dest}"
+			return 0
+		fi
+	done
+
+	warn "No golden versions file for ${DISTRO_ID} ${VERSION_ID}${arch:+ (${arch})} in release ${TTIS_GOLDEN_VERSIONS_TAG}"
+	return 1
 }
 
 # Function to verify download
