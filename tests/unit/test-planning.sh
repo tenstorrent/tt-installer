@@ -255,4 +255,53 @@ CONTAINER_CLI=""
 plan=$(TT_INSTALLER_ARCH=x86_64 TT_INSTALLER_KERNEL=6.0.0-test render_install_plan)
 [[ "${plan}" == *"Metalium image: ghcr.io/tenstorrent/tt-metal:latest (disabled)"* ]]
 
+# ── golden schema asset naming ───────────────────────────────────────────────
+# tt-sw-manifest publishes one .ttis per distro *and* architecture, plus an
+# unqualified name that is an alias for amd64's. Only amd64 may use the alias.
+[[ "$(TT_INSTALLER_ARCH=x86_64 golden_schema_arch)" = amd64 ]]
+[[ "$(TT_INSTALLER_ARCH=aarch64 golden_schema_arch)" = arm64 ]]
+[[ "$(TT_INSTALLER_ARCH=riscv64 golden_schema_arch)" = riscv64 ]]
+[[ -z "$(TT_INSTALLER_ARCH=ppc64le golden_schema_arch)" ]]
+
+# Stand in for the release server: GOLDEN_ASSETS lists the names it serves.
+# shellcheck disable=SC2317  # reached through fetch_golden_schema
+curl() {
+	local out="" url="" arg
+	while [[ $# -gt 0 ]]; do
+		arg="$1"
+		case "${arg}" in
+			-o) out="$2"; shift 2 ;;
+			-*) shift ;;
+			*) url="${arg}"; shift ;;
+		esac
+	done
+	local name="${url##*/}" served
+	for served in ${GOLDEN_ASSETS}; do
+		if [[ "${served}" = "${name}" ]]; then
+			echo served >"${out}"
+			return 0
+		fi
+	done
+	return 22
+}
+
+WORKDIR=$(mktemp -d)
+DISTRO_ID=ubuntu
+VERSION_ID=24.04
+golden_asset() { # arch, served assets -> asset name chosen, or "" when refused
+	GOLDEN_SCHEMA_FILE=""
+	GOLDEN_ASSETS="$2" TT_INSTALLER_ARCH="$1" fetch_golden_schema >/dev/null 2>&1 || true
+	printf '%s' "${GOLDEN_SCHEMA_FILE##*/}"
+}
+
+[[ "$(golden_asset x86_64 "ubuntu-24.04-amd64.ttis ubuntu-24.04.ttis")" = ubuntu-24.04-amd64.ttis ]]
+[[ "$(golden_asset x86_64 "ubuntu-24.04.ttis")" = ubuntu-24.04.ttis ]]
+[[ "$(golden_asset riscv64 "ubuntu-24.04-riscv64.ttis")" = ubuntu-24.04-riscv64.ttis ]]
+[[ "$(golden_asset aarch64 "ubuntu-24.04-arm64.ttis")" = ubuntu-24.04-arm64.ttis ]]
+# The alias is amd64's: a non-amd64 host must not silently inherit those pins.
+[[ -z "$(golden_asset riscv64 "ubuntu-24.04.ttis")" ]]
+[[ -z "$(golden_asset aarch64 "ubuntu-24.04.ttis")" ]]
+[[ -z "$(golden_asset x86_64 "")" ]]
+unset -f curl golden_asset
+
 echo -e "\033[0;32mTests passed!\033[0m"
