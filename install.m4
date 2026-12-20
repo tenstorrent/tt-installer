@@ -1382,17 +1382,44 @@ install_podman() {
 	esac
 }
 
-# Install Docker using the official Docker installation script
+# Whether download.docker.com carries packages for this architecture. get.docker.com
+# only adds that repository, so on anything else it fails at the first apt update.
+# Checked 2026-12: ubuntu noble's Release names "amd64 arm64 armhf s390x ppc64el",
+# and binary-riscv64 is a 404 there and on debian trixie.
+docker_upstream_has_arch() {
+	case "${TT_INSTALLER_ARCH:-$(uname -m)}" in
+		x86_64 | amd64 | aarch64 | arm64 | armv7l | armhf | s390x | ppc64le | ppc64el) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+# Install Docker: upstream's script where Docker publishes packages, the
+# distribution's own otherwise.
 install_docker() {
 	log "Installing Docker"
 	cd "${WORKDIR}"
 
-	# Download Docker installation script
-	curl -fsSL https://get.docker.com -o get-docker.sh
-	verify_download "get-docker.sh"
+	if docker_upstream_has_arch; then
+		# Download Docker installation script
+		curl -fsSL https://get.docker.com -o get-docker.sh
+		verify_download "get-docker.sh"
 
-	# Run the Docker installation script
-	sudo sh get-docker.sh
+		# Run the Docker installation script
+		sudo sh get-docker.sh
+	else
+		# Docker publishes nothing for this architecture, but the distribution does:
+		# docker.io is the same engine, and compose and buildx ship beside it, which
+		# is what get.docker.com would have installed.
+		log "Docker publishes no packages for ${TT_INSTALLER_ARCH:-$(uname -m)}; installing the distribution's Docker instead"
+		case "${PKG_MANAGER}" in
+			"apt-get")
+				apt_get install -y docker.io docker-compose-v2 docker-buildx
+				;;
+			*)
+				error_exit "No Docker packages for ${TT_INSTALLER_ARCH:-$(uname -m)} from Docker or ${PKG_MANAGER}; install a container runtime yourself, or re-run with --install-container-runtime podman or none"
+				;;
+		esac
+	fi
 
 	# Add current user to docker group
 	sudo usermod -aG docker "$(whoami)"

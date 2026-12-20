@@ -255,4 +255,14 @@ CONTAINER_CLI=""
 plan=$(TT_INSTALLER_ARCH=x86_64 TT_INSTALLER_KERNEL=6.0.0-test render_install_plan)
 [[ "${plan}" == *"Metalium image: ghcr.io/tenstorrent/tt-metal:latest (disabled)"* ]]
 
+# ── Docker: upstream script vs the distribution's packages ───────────────────
+# get.docker.com only adds download.docker.com, whose ubuntu/noble Release names
+# "amd64 arm64 armhf s390x ppc64el" -- riscv64 is a 404 there.
+TT_INSTALLER_ARCH=x86_64 docker_upstream_has_arch
+TT_INSTALLER_ARCH=aarch64 docker_upstream_has_arch
+TT_INSTALLER_ARCH=armhf docker_upstream_has_arch
+TT_INSTALLER_ARCH=s390x docker_upstream_has_arch
+! TT_INSTALLER_ARCH=riscv64 docker_upstream_has_arch
+! TT_INSTALLER_ARCH=loongarch64 docker_upstream_has_arch
+
 echo -e "\033[0;32mTests passed!\033[0m"
