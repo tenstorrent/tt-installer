@@ -144,6 +144,64 @@ resolve_package_actions
 [[ "${SYSTEM_PACKAGES[*]}" = "$(printf '%s\n' "${SYSTEM_PACKAGES[@]}" | LC_ALL=C sort | paste -sd ' ' -)" ]]
 [[ "${PYTHON_PACKAGES[*]}" = "$(printf '%s\n' "${PYTHON_PACKAGES[@]}" | LC_ALL=C sort | paste -sd ' ' -)" ]]
 
+# --- tt_devices_have_active_iommu / resolve_hugepages_action ---
+pci_root=$(mktemp -d)
+add_pci_device() { # <tree> <bdf> <vendor> [iommu_group type]
+	mkdir -p "${pci_root}/$1/$2"
+	printf '%s\n' "$3" > "${pci_root}/$1/$2/vendor"
+	if [[ -n "${4:-}" ]]; then
+		mkdir -p "${pci_root}/$1/$2/iommu_group"
+		printf '%s\n' "$4" > "${pci_root}/$1/$2/iommu_group/type"
+	fi
+}
+iommu_state() {
+	local rc=0
+	TT_INSTALLER_PCI_SYSFS="${pci_root}/$1" tt_devices_have_active_iommu || rc=$?
+	printf '%s' "${rc}"
+}
+mkdir -p "${pci_root}/empty"
+add_pci_device other 0000:00:02.0 0x8086 DMA
+add_pci_device active 0000:00:02.0 0x8086
+add_pci_device active 0000:01:00.0 0x1e52 DMA
+add_pci_device active 0000:02:00.0 0x1e52 DMA-FQ
+add_pci_device nogroup 0000:01:00.0 0x1e52
+add_pci_device identity 0000:01:00.0 0x1e52 identity
+add_pci_device mixed 0000:01:00.0 0x1e52 DMA
+add_pci_device mixed 0000:02:00.0 0x1e52 identity
+[[ "$(iommu_state empty)" = 2 ]]
+[[ "$(iommu_state other)" = 2 ]]
+[[ "$(iommu_state missing-dir)" = 2 ]]
+[[ "$(iommu_state active)" = 0 ]]
+[[ "$(iommu_state nogroup)" = 1 ]]
+[[ "$(iommu_state identity)" = 1 ]]
+[[ "$(iommu_state mixed)" = 1 ]]
+
+resolve_hugepages_with() { # <tree> <initial on|off> [original args...]
+	local tree="$1"
+	_arg_install_hugepages="$2"
+	shift 2
+	ORIGINAL_ARGS=("$@")
+	TT_INSTALLER_PCI_SYSFS="${pci_root}/${tree}" resolve_hugepages_action
+}
+_arg_mode_container=off
+resolve_hugepages_with active on
+[[ "${_arg_install_hugepages}" = off && "${HUGEPAGES_REASON}" = "not needed"* ]]
+resolve_hugepages_with nogroup on
+[[ "${_arg_install_hugepages}" = on && "${HUGEPAGES_REASON}" = "the host IOMMU is not active for a Tenstorrent PCIe device" ]]
+resolve_hugepages_with empty on
+[[ "${_arg_install_hugepages}" = on && "${HUGEPAGES_REASON}" = "no Tenstorrent PCIe device found"* ]]
+resolve_hugepages_with active on --install-hugepages
+[[ "${_arg_install_hugepages}" = on && "${HUGEPAGES_REASON}" = "requested with --install-hugepages" ]]
+resolve_hugepages_with nogroup off --no-install-hugepages
+[[ "${_arg_install_hugepages}" = off && "${HUGEPAGES_REASON}" = "disabled" ]]
+_arg_mode_container=on
+resolve_hugepages_with nogroup off
+[[ "${_arg_install_hugepages}" = off && "${HUGEPAGES_REASON}" = "container mode" ]]
+_arg_mode_container=off
+# shellcheck disable=SC2034
+ORIGINAL_ARGS=()
+rm -rf "${pci_root}"
+
 # --- resolve_container_runtime: stubbed environments ---
 docker_bin=$(mktemp -d)
 cat > "${docker_bin}/docker" <<'STUB'

@@ -14,7 +14,7 @@ exit 11 #)
 # ARG_VERSION([echo "__INSTALLER_DEVELOPMENT_BUILD__"])
 # ========================= Boolean Arguments =========================
 # ARG_OPTIONAL_BOOLEAN([install-kmd],,[Kernel-Mode-Driver installation],[on])
-# ARG_OPTIONAL_BOOLEAN([install-hugepages],,[Configure HugePages],[on])
+# ARG_OPTIONAL_BOOLEAN([install-hugepages],,[Install system tools and configure HugePages. Deprecated: Metalium is only officially supported on IOMMU-enabled devices. Default: only when the host IOMMU is not active for a Tenstorrent PCIe device (a host can have an IOMMU available without it being active for a given device). Pass --install-hugepages to always install, --no-install-hugepages to never install],[on])
 # ARG_OPTIONAL_SINGLE([install-container-runtime],,[Container runtime to install: auto (install Docker unless a runtime is already present), podman, docker, none],[auto])
 # ARG_OPTIONAL_BOOLEAN([install-metalium-container],,[Download and install Metalium container],[on])
 # ARG_OPTIONAL_BOOLEAN([install-forge-container],,[Download and install Forge container],[off])
@@ -51,7 +51,7 @@ exit 11 #)
 # ========================= Version Arguments =========================
 # ARG_OPTIONAL_SINGLE([kmd-version],,[Specific version of TT-KMD to install],[])
 # ARG_OPTIONAL_SINGLE([fw-version],,[Specific version of firmware to install],[])
-# ARG_OPTIONAL_SINGLE([systools-version],,[Specific version of system tools to install],[])
+# ARG_OPTIONAL_SINGLE([systools-version],,[Specific version of system tools to install (only installed for HugePages, see --install-hugepages)],[])
 # ARG_OPTIONAL_SINGLE([smi-version],,[Specific version of tt-smi to install],[])
 # ARG_OPTIONAL_SINGLE([flash-version],,[Specific version of tt-flash to install],[])
 # ARG_OPTIONAL_SINGLE([topology-version],,[Specific version of tt-topology to install],[])
@@ -344,6 +344,75 @@ resolve_base_packages() {
 	esac
 }
 
+# Check whether the host's IOMMU is active for every Tenstorrent PCIe device.
+#
+# Two different things are easy to confuse here:
+#   - IOMMU availability is a property of the host: the platform has an IOMMU
+#     and it is enabled in firmware and in the kernel.
+#   - IOMMU activation is per PCIe device: the device's IOMMU group is in a
+#     translating (DMA) domain.
+# A host can have an IOMMU available and still not have it active for a given
+# device, e.g. when the kernel runs it in passthrough mode (the group type is
+# "identity"). A VM guest sees no IOMMU at all unless the hypervisor exposes a
+# virtual one, whatever the physical host has.
+#
+# Only per-device activation decides whether Metalium needs HugePages, so that
+# is what is checked, the same way tt-umd does: the device's iommu_group type
+# starts with "DMA" (DMA or DMA-FQ). Anything else counts as not active.
+# Returns 0 if active for every device, 1 if it is not active for at least
+# one, and 2 if no Tenstorrent PCIe device was found (nothing can be concluded).
+# Read-only; TT_INSTALLER_PCI_SYSFS overrides the sysfs directory for tests.
+tt_devices_have_active_iommu() {
+	local sysfs="${TT_INSTALLER_PCI_SYSFS:-/sys/bus/pci/devices}"
+	local dev vendor iommu_type result=2
+	for dev in "${sysfs}"/*; do
+		[[ -r "${dev}/vendor" ]] || continue
+		read -r vendor < "${dev}/vendor" || continue
+		[[ "${vendor}" = "0x1e52" ]] || continue
+		result=0
+		iommu_type=""
+		if [[ -r "${dev}/iommu_group/type" ]]; then
+			read -r iommu_type < "${dev}/iommu_group/type" || iommu_type=""
+		fi
+		[[ "${iommu_type}" = DMA* ]] || return 1
+	done
+	return "${result}"
+}
+
+# Decide whether to install system tools (tenstorrent-tools), which configure
+# the 1G HugePages that Metalium needs when the host IOMMU is not active for a
+# Tenstorrent PCIe device. When it is active for all of them HugePages are not
+# needed, so the package is skipped unless the user asked for it explicitly. Sets _arg_install_hugepages to the outcome
+# and HUGEPAGES_REASON to a short explanation. Read-only.
+resolve_hugepages_action() {
+	if [[ "${_arg_install_hugepages}" = "off" ]]; then
+		if [[ "${_arg_mode_container}" = "on" ]]; then
+			HUGEPAGES_REASON="container mode"
+		else
+			HUGEPAGES_REASON="disabled"
+		fi
+	elif arg_was_passed "--install-hugepages"; then
+		HUGEPAGES_REASON="requested with --install-hugepages"
+	else
+		local iommu_state=0
+		tt_devices_have_active_iommu || iommu_state=$?
+		case "${iommu_state}" in
+			0)
+				_arg_install_hugepages="off"
+				HUGEPAGES_REASON="not needed, the host IOMMU is active for every Tenstorrent PCIe device"
+				;;
+			1) HUGEPAGES_REASON="the host IOMMU is not active for a Tenstorrent PCIe device" ;;
+			*) HUGEPAGES_REASON="no Tenstorrent PCIe device found, IOMMU state unknown" ;;
+		esac
+	fi
+}
+
+# Running on HugePages, i.e. on a host whose IOMMU is not active for the
+# Tenstorrent PCIe devices, is deprecated.
+# TODO: remove HugePages support (--install-hugepages, --systools-version and
+# tenstorrent-tools in the package map) once such hosts are no longer supported.
+readonly HUGEPAGES_DEPRECATION="Deprecation warning: Metalium is only officially supported on IOMMU-enabled devices."
+
 # Build the package registry from the single package map and imported extras.
 build_package_registry() {
 	declare -gA package_registry=()
@@ -500,7 +569,10 @@ render_install_plan() {
 	echo "TT system packages: ${SYSTEM_PACKAGES[*]:-none}"
 	echo "Python packages: ${PYTHON_PACKAGES[*]:-none}"
 	echo "tt-cli: ${_arg_install_tt_cli}${tt_cli_detail}"
-	echo "HugePages: ${_arg_install_hugepages}"
+	echo "HugePages: ${_arg_install_hugepages} (${HUGEPAGES_REASON:-unresolved})"
+	if [[ "${_arg_install_hugepages}" = "on" ]]; then
+		echo "${HUGEPAGES_DEPRECATION}"
+	fi
 	echo "Firmware: ${RESOLVED_FIRMWARE_ACTION} ${_arg_fw_version:-latest}"
 	echo "Privileged operations: suppressed (sudo, package manager, DKMS, modprobe, tt-flash, reboot)"
 	echo "Containers: runtime=${RESOLVED_CONTAINER_RUNTIME} present=${CONTAINER_RUNTIME_PRESENT} command=${CONTAINER_CLI:-none}"
@@ -1607,6 +1679,7 @@ main() {
 	fi
 	normalize_options || return 1
 	disable_unused_container_runtime
+	resolve_hugepages_action
 
 	# Dry-run deliberately stops before prompts, sudo, package managers, Python
 	# environment creation, payload downloads, clones, wrapper creation, export,
@@ -1644,7 +1717,13 @@ main() {
 		warn "KMD installation will be skipped"
 	fi
 	if [[ "${_arg_install_hugepages}" = "off" ]]; then
-		warn "HugePages setup will be skipped"
+		if [[ "${HUGEPAGES_REASON}" = "not needed"* ]]; then
+			log "Skipping system tools and HugePages setup: ${HUGEPAGES_REASON}"
+		else
+			warn "HugePages setup will be skipped"
+		fi
+	else
+		warn "${HUGEPAGES_DEPRECATION} Installing system tools to configure HugePages: ${HUGEPAGES_REASON}."
 	fi
 	if [[ "${_arg_install_container_runtime}" = "none" ]]; then
 		warn "Container runtime installation will be skipped"
@@ -1968,6 +2047,7 @@ if [[ "${INSTALLER_SOURCE_ONLY}" = "1" ]]; then
 	export -f normalize_options resolve_base_packages build_package_registry \
 		resolve_package_actions disable_unused_container_runtime \
 		resolve_container_runtime resolve_firmware_action \
+		tt_devices_have_active_iommu resolve_hugepages_action arg_was_passed \
 		render_install_plan render_qb2_fix_plan qb2_legacy_iso_install \
 		qb2_hello_world_fix_needed qb2_upgrade_prompt_fix_needed
 fi
