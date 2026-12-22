@@ -21,6 +21,32 @@ printf '%s\n' sentinel > "${home}/.local/lib/sentinel"
 printf '%s\n' sentinel > "${home}/.tenstorrent-venv"
 forbidden_log="${tmp_root}/forbidden.log"
 
+# Fake PCI sysfs trees so IOMMU detection does not depend on the test host.
+# make_pci_sysfs <name> <iommu_group type, or "none">...  (one Tenstorrent device each)
+make_pci_sysfs() {
+	local root="${tmp_root}/sysfs-$1" index=0 iommu_type
+	shift
+	mkdir -p "${root}/0000:00:1f.0"
+	printf '%s\n' 0x8086 > "${root}/0000:00:1f.0/vendor"
+	for iommu_type in "$@"; do
+		local dev="${root}/0000:0${index}:00.0"
+		mkdir -p "${dev}"
+		printf '%s\n' 0x1e52 > "${dev}/vendor"
+		if [[ "${iommu_type}" != "none" ]]; then
+			mkdir -p "${dev}/iommu_group"
+			printf '%s\n' "${iommu_type}" > "${dev}/iommu_group/type"
+		fi
+		index=$((index + 1))
+	done
+	printf '%s' "${root}"
+}
+sysfs_no_device=$(make_pci_sysfs no-device)
+sysfs_iommu=$(make_pci_sysfs iommu DMA-FQ DMA)
+sysfs_no_iommu=$(make_pci_sysfs no-iommu none)
+sysfs_passthrough=$(make_pci_sysfs passthrough identity)
+sysfs_mixed=$(make_pci_sysfs mixed DMA none)
+pci_sysfs="${sysfs_no_device}"
+
 for command_name in sudo apt apt-get dnf dkms modprobe tt-flash reboot systemctl \
 	usermod groupadd pip pip3 pipx uv git wget ssh scp nc ncat rpm; do
 	cat > "${stub_bin}/${command_name}" <<'EOF'
@@ -83,6 +109,7 @@ run_installer() {
 	shift
 	HOME="${home}" TMPDIR="${tmp_dir}" PATH="${stub_bin}:${PATH}" \
 	TT_INSTALLER_OS_RELEASE="${os_release}" FORBIDDEN_LOG="${forbidden_log}" FIXTURES="${FIXTURES}" \
+	TT_INSTALLER_PCI_SYSFS="${pci_sysfs}" \
 		bash "${INSTALLER}" "$@"
 }
 
@@ -175,7 +202,7 @@ assert_no_mutation
 
 output=$(run_installer "${FIXTURES}/os-release-ubuntu-24.04" \
 	--dry-run --versions rolling --mode-container --update-firmware off)
-assert_output "${output}" "HugePages: off"
+assert_output "${output}" "HugePages: off (container mode)"
 assert_output "${output}" "Containers: runtime=none"
 assert_output "${output}" "Reboot: suppressed (never)"
 assert_no_mutation
@@ -185,6 +212,66 @@ output=$(run_installer "${FIXTURES}/os-release-ubuntu-24.04" \
 	--no-install-metalium-container --no-install-metalium-models-container \
 	--no-install-forge-container)
 assert_output "${output}" "Containers: runtime=none"
+assert_no_mutation
+
+# System tools (HugePages) are installed only when the host IOMMU is not
+# active for a Tenstorrent PCIe device, and
+# that path carries a deprecation warning.
+deprecation="Deprecation warning: Metalium is only officially supported on IOMMU-enabled devices."
+refute_output() {
+	if [[ "$1" == *"$2"* ]]; then
+		echo "unexpected output pattern: $2" >&2
+		return 1
+	fi
+}
+hugepages_plan() {
+	pci_sysfs="$1"
+	shift
+	run_installer "${FIXTURES}/os-release-ubuntu-24.04" \
+		--dry-run --versions release --update-firmware off "$@"
+	pci_sysfs="${sysfs_no_device}"
+}
+
+output=$(hugepages_plan "${sysfs_iommu}")
+assert_output "${output}" "HugePages: off (not needed, the host IOMMU is active for every Tenstorrent PCIe device)"
+refute_output "${output}" "tenstorrent-tools"
+refute_output "${output}" "${deprecation}"
+assert_no_mutation
+
+for sysfs in "${sysfs_no_iommu}" "${sysfs_passthrough}" "${sysfs_mixed}"; do
+	output=$(hugepages_plan "${sysfs}")
+	assert_output "${output}" "HugePages: on (the host IOMMU is not active for a Tenstorrent PCIe device)"
+	assert_output "${output}" "tenstorrent-tools=1.2.3"
+	assert_output "${output}" "${deprecation}"
+	assert_no_mutation
+done
+
+output=$(hugepages_plan "${sysfs_no_device}")
+assert_output "${output}" "HugePages: on (no Tenstorrent PCIe device found, IOMMU state unknown)"
+assert_output "${output}" "tenstorrent-tools=1.2.3"
+assert_output "${output}" "${deprecation}"
+assert_no_mutation
+
+output=$(hugepages_plan "${sysfs_iommu}" --install-hugepages)
+assert_output "${output}" "HugePages: on (requested with --install-hugepages)"
+assert_output "${output}" "tenstorrent-tools=1.2.3"
+assert_output "${output}" "${deprecation}"
+assert_no_mutation
+
+output=$(hugepages_plan "${sysfs_no_iommu}" --no-install-hugepages)
+assert_output "${output}" "HugePages: off (disabled)"
+refute_output "${output}" "tenstorrent-tools"
+refute_output "${output}" "${deprecation}"
+assert_no_mutation
+
+# A full .ttis import records tenstorrent-tools, but an active IOMMU still skips it.
+pci_sysfs="${sysfs_iommu}"
+output=$(run_installer "${FIXTURES}/os-release-ubuntu-24.04" \
+	--dry-run --versions "${FIXTURES}/dry-run-apt.ttis")
+pci_sysfs="${sysfs_no_device}"
+assert_output "${output}" "HugePages: off (not needed"
+refute_output "${output}" "tenstorrent-tools="
+assert_output "${output}" "tenstorrent-dkms=1.2.3"
 assert_no_mutation
 
 expect_failure() {

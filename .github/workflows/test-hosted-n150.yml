@@ -1,4 +1,4 @@
-name: Test Installer - Hosted N150
+name: Test Installer - Hosted hardware
 
 on:
   workflow_call:
@@ -16,8 +16,22 @@ on:
 
 jobs:
   test-hosted-n150:
-    name: Test on hosted N150
-    runs-on: tt-ubuntu-2204-n150-stable
+    name: Test on hosted ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Metalium needs either the host IOMMU active for the card's PCIe device
+        # or 1G HugePages (set up by tenstorrent-tools). Cover both: the standard
+        # runners are VMs with no virtual IOMMU, so none is active for the card;
+        # the viommu runner exposes one and it is active for the card.
+        include:
+          - name: N150
+            runner: tt-ubuntu-2204-n150-stable
+            hugepages: "HugePages: on (the host IOMMU is not active for a Tenstorrent PCIe device)"
+          - name: P150b (vIOMMU)
+            runner: tt-ubuntu-2204-p150b-viommu-stable
+            hugepages: "HugePages: off (not needed, the host IOMMU is active for every Tenstorrent PCIe device)"
 
     steps:
     - name: Prepare system
@@ -47,6 +61,28 @@ jobs:
         update-firmware: "off"
         export-schema-path: /tmp/tt-installer-state.ttis
         upload-artifact: "false"
+
+    # The installer installs tenstorrent-tools (HugePages) only when the host
+    # IOMMU is not active for the card's PCIe device. The runners come with the package preinstalled, so check
+    # the installer's own decision from its dry-run plan instead.
+    - name: Check HugePages decision for this runner
+      env:
+        EXPECTED_HUGEPAGES: ${{ matrix.hugepages }}
+        INSTALL_CHANNEL: ${{ inputs.channel }}
+      run: |
+        set -euo pipefail
+        for dev in /sys/bus/pci/devices/*; do
+          if [[ "$(cat "${dev}/vendor")" == "0x1e52" ]]; then
+            echo "Tenstorrent device ${dev##*/}: iommu_group type '$(cat "${dev}/iommu_group/type" 2>/dev/null || echo none)'"
+          fi
+        done
+        plan="$(bash install.sh --dry-run --versions "${INSTALL_CHANNEL}" --update-firmware off)"
+        grep -E '^(TT system packages|HugePages|Deprecation warning)' <<< "${plan}"
+        if ! grep -qF "${EXPECTED_HUGEPAGES}" <<< "${plan}"; then
+          echo "::error::expected '${EXPECTED_HUGEPAGES}' in the dry-run plan"
+          exit 1
+        fi
+        echo "✓ HugePages decision matches this runner"
 
     - name: Schema write/validate/read
       run: |
@@ -91,10 +127,17 @@ jobs:
         # the run below will surface a more actionable error if the image is absent)
         sudo docker pull "${METALIUM_IMAGE}" || true
 
+        # Same rule as the installed wrappers: mount HugePages only where the
+        # host has them (not needed when the IOMMU is active for the card).
+        HUGEPAGE_ARGS=()
+        if [[ -d /dev/hugepages-1G ]]; then
+          HUGEPAGE_ARGS+=(--volume=/dev/hugepages-1G:/dev/hugepages-1G)
+        fi
+
         sudo docker run --rm \
           --privileged \
           --log-driver none \
-          --volume=/dev/hugepages-1G:/dev/hugepages-1G \
+          "${HUGEPAGE_ARGS[@]}" \
           --volume="${PWD}/tests/metalium-workload.py:/metalium-workload.py:ro" \
           --device=/dev/tenstorrent:/dev/tenstorrent \
           --network=host \

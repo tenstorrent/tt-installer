@@ -29,7 +29,7 @@ tt-installer performs the following actions on your system:
 2. Adds Tenstorrent package repositories to your package manager
 3. Installs Tenstorrent software from the package repositories, including:
    - Kernel-Mode Driver (KMD)
-   - System tools and HugePages configuration
+   - System tools and HugePages configuration, only when the host IOMMU is not active for a Tenstorrent PCIe device (see [HugePages and IOMMU](#hugepages-and-iommu))
    - Python packages (tt-flash, tt-smi, etc.)
    - tt-cli (the `tt` command), as an isolated [uv](https://github.com/astral-sh/uv) tool
 4. Updates your card's firmware using tt-flash
@@ -84,6 +84,46 @@ To skip certain components:
 ```bash
 ./install.sh --no-install-kmd --no-install-hugepages
 ```
+
+### HugePages and IOMMU
+
+Metalium needs one of two things on the host: its IOMMU active for each
+Tenstorrent PCIe device, or 1G HugePages. HugePages are set up by the system
+tools package (`tenstorrent-tools`).
+
+Having an IOMMU available on the host is not the same as it being active for a
+device:
+
+- **Available** is a property of the host: the platform has an IOMMU and it is
+  enabled in firmware and in the kernel.
+- **Active** is per PCIe device: the device's IOMMU group is in a translating
+  (DMA) domain. You can check with
+  `cat /sys/bus/pci/devices/<address>/iommu_group/type`, which reads `DMA` or
+  `DMA-FQ` when active.
+
+A host can have an IOMMU available that is not active for a device, for example
+when the kernel runs it in passthrough mode (the type reads `identity`). A
+virtual machine sees no IOMMU unless the hypervisor exposes a virtual one,
+whatever the physical host has.
+
+> **Deprecation warning:** Metalium is only officially supported on
+> IOMMU-enabled devices. Running on HugePages, without an IOMMU, still works but
+> is deprecated.
+
+By default the installer checks each Tenstorrent PCIe device and installs the
+system tools only when the IOMMU is not active for at least one of them. If no
+device is found, it installs them, since it cannot tell.
+
+```bash
+# Always install system tools and configure HugePages
+./install.sh --install-hugepages
+
+# Never install them
+./install.sh --no-install-hugepages
+```
+
+The `tt-metalium`, `tt-metalium-models` and `tt-forge` wrappers mount HugePages
+into the container only when they exist on the host.
 
 ### Container runtime selection
 
