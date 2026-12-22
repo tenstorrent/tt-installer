@@ -22,7 +22,7 @@ inputs:
     description: >-
       'hardware' for a runner with a Tenstorrent card (full install incl. KMD),
       or 'container' for a hardware-less runner (adds --mode-container, which
-      skips KMD, HugePages, SFPI, and the container runtime).
+      skips KMD, SFPI, and the container runtime).
     required: false
     default: "hardware"
   update-firmware:

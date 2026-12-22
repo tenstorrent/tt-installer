@@ -29,7 +29,6 @@ tt-installer performs the following actions on your system:
 2. Adds Tenstorrent package repositories to your package manager
 3. Installs Tenstorrent software from the package repositories, including:
    - Kernel-Mode Driver (KMD)
-   - System tools and HugePages configuration
    - Python packages (tt-flash, tt-smi, etc.)
    - tt-cli (the `tt` command), as an isolated [uv](https://github.com/astral-sh/uv) tool
 4. Updates your card's firmware using tt-flash
@@ -82,7 +81,7 @@ then runs the dry-run harnesses in Ubuntu, Debian, and Fedora containers.
 
 To skip certain components:
 ```bash
-./install.sh --no-install-kmd --no-install-hugepages
+./install.sh --no-install-kmd --no-install-sfpi
 ```
 
 ### Container runtime selection
@@ -168,7 +167,7 @@ than what is on your system. The installer handles this by passing
 pinned version is below the installed one through `dnf downgrade` (dnf's
 `install` command cannot downgrade a package).
 
-Note that the installer requires superuser (sudo) permisssions to install packages, add DKMS modules, and configure hugepages.
+Note that the installer requires superuser (sudo) permisssions to install packages, and add DKMS modules.
 
 ### Verifying release assets
 
@@ -224,7 +223,7 @@ or the Marketplace listing — the examples below use `v3.2.0`.
 
 The action works on a runner with a Tenstorrent card (full install, the default)
 or on a hardware-less runner via `mode: container`, which skips the parts that
-need a device (KMD, HugePages, SFPI, container runtime):
+need a device (KMD, SFPI, container runtime):
 
 ```yaml
 - uses: tenstorrent/tt-installer@v3.2.0
@@ -233,8 +232,8 @@ need a device (KMD, HugePages, SFPI, container runtime):
     mode: container           # runs on a plain ubuntu runner, no TT card
 ```
 
-The runner must allow passwordless `sudo` (the installer adds DKMS modules and
-configures HugePages). Firmware updates are **off by default** so CI never
+The runner must allow passwordless `sudo` (the installer installs packages and
+adds DKMS modules). Firmware updates are **off by default** so CI never
 flashes a device.
 
 ### Action inputs

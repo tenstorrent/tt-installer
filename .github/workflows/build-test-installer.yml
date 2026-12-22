@@ -125,7 +125,7 @@ jobs:
       channel: rolling
 
   # Dogfood the composite CI action against the freshly built install.sh, with no
-  # hardware: container mode skips KMD/HugePages/SFPI and firmware stays off.
+  # hardware: container mode skips KMD/SFPI and firmware stays off.
   test-action-container:
     name: Test CI action (container mode)
     needs: [build, validate-golden]
@@ -426,13 +426,6 @@ jobs:
           echo "✓ FW version fetched: $fw_ver"
         else
           echo "⚠ FW version fetch failed (may be rate limited)"
-        fi
-
-        # Test system tools version fetching
-        if systools_ver=$(fetch_latest_version "${TT_SYSTOOLS_GH_REPO}" "v"); then
-          echo "✓ System tools version fetched: $systools_ver"
-        else
-          echo "⚠ System tools version fetch failed (may be rate limited)"
         fi
 
         # Test SMI version fetching
