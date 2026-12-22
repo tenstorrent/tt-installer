@@ -94,7 +94,6 @@ jobs:
         sudo docker run --rm \
           --privileged \
           --log-driver none \
-          --volume=/dev/hugepages-1G:/dev/hugepages-1G \
           --volume="${PWD}/tests/metalium-workload.py:/metalium-workload.py:ro" \
           --device=/dev/tenstorrent:/dev/tenstorrent \
           --network=host \

@@ -857,7 +857,6 @@ METALIUM_IMAGE="${_arg_metalium_image_url}:${_arg_metalium_image_tag}"
 ${CONTAINER_CLI} run --rm -it \\
   --privileged \\
   --log-driver none \\
-  --volume=/dev/hugepages-1G:/dev/hugepages-1G \\
   --volume=\${HOME}:/home/user \\
   --device=/dev/tenstorrent:/dev/tenstorrent \\
   --workdir=/home/user \\
@@ -933,7 +932,6 @@ METALIUM_IMAGE="${METALIUM_MODELS_IMAGE_URL}:${METALIUM_MODELS_IMAGE_TAG}"
 ${CONTAINER_CLI} run --rm -it \\
   --privileged \\
   --log-driver none \\
-  --volume=/dev/hugepages-1G:/dev/hugepages-1G \\
   --device=/dev/tenstorrent:/dev/tenstorrent \\
   --env=DISPLAY=\${DISPLAY} \\
   --env=HOME=/home/user \\
@@ -1026,8 +1024,6 @@ FORGE_IMAGE="${_arg_forge_image_url}:${_arg_forge_image_tag}"
 ${CONTAINER_CLI} run --rm -it \\
   --privileged \\
   --log-driver none \\
-  --volume=/dev/hugepages:/dev/hugepages \\
-  --volume=/dev/hugepages-1G:/dev/hugepages-1G \\
   --volume=/lib/modules:/lib/modules \\
   --volume=\${HOME}:/home/user \\
   --device=/dev/tenstorrent:/dev/tenstorrent \\
@@ -1539,6 +1535,8 @@ main() {
 
 	# tt-system-tools is no longer installed, so its options do nothing. They
 	# are still accepted so that existing invocations keep working.
+	# TODO: remove --install-hugepages and --systools-version (the ARG_OPTIONAL_*
+	# declarations above, this warning, and its test) in a later release.
 	local deprecated_opt
 	for deprecated_opt in --install-hugepages --no-install-hugepages --systools-version; do
 		if arg_was_passed "${deprecated_opt}"; then
