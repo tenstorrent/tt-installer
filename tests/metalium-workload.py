@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 #
-# Smoke test for the tt-metalium container on an N150 device.
+# Smoke test for the tt-metalium container on a single Tenstorrent device.
 # Opens a device, runs a simple on-device tensor add, and verifies the result.
 # Uses ttnn native ops only — no torch dependency.
 # Run via: docker run ... --entrypoint python3 <image> /metalium-workload.py
