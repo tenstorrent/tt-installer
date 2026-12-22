@@ -927,12 +927,19 @@ install_metalium_container() {
 # Image configuration
 METALIUM_IMAGE="${_arg_metalium_image_url}:${_arg_metalium_image_tag}"
 
+# HugePages are only set up on hosts whose IOMMU is not active for the
+# Tenstorrent PCIe devices, so mount them only where they exist.
+HUGEPAGE_ARGS=()
+if [[ -d /dev/hugepages-1G ]]; then
+  HUGEPAGE_ARGS+=(--volume=/dev/hugepages-1G:/dev/hugepages-1G)
+fi
+
 # Run the command using container runtime
 
 ${CONTAINER_CLI} run --rm -it \\
   --privileged \\
   --log-driver none \\
-  --volume=/dev/hugepages-1G:/dev/hugepages-1G \\
+  "\${HUGEPAGE_ARGS[@]}" \\
   --volume=\${HOME}:/home/user \\
   --device=/dev/tenstorrent:/dev/tenstorrent \\
   --workdir=/home/user \\
@@ -1005,10 +1012,18 @@ METALIUM_IMAGE="${METALIUM_MODELS_IMAGE_URL}:${METALIUM_MODELS_IMAGE_TAG}"
 #
 #  addition of --entrypoint /bin/bash: The current upstream container needs to
 #  override the entrypoint. Why not just corral users into /bin/bash?
+#
+# HugePages are only set up on hosts whose IOMMU is not active for the
+# Tenstorrent PCIe devices, so mount them only where they exist.
+HUGEPAGE_ARGS=()
+if [[ -d /dev/hugepages-1G ]]; then
+  HUGEPAGE_ARGS+=(--volume=/dev/hugepages-1G:/dev/hugepages-1G)
+fi
+
 ${CONTAINER_CLI} run --rm -it \\
   --privileged \\
   --log-driver none \\
-  --volume=/dev/hugepages-1G:/dev/hugepages-1G \\
+  "\${HUGEPAGE_ARGS[@]}" \\
   --device=/dev/tenstorrent:/dev/tenstorrent \\
   --env=DISPLAY=\${DISPLAY} \\
   --env=HOME=/home/user \\
@@ -1096,13 +1111,21 @@ install_forge_container() {
 # Image configuration
 FORGE_IMAGE="${_arg_forge_image_url}:${_arg_forge_image_tag}"
 
+# HugePages are only set up on hosts whose IOMMU is not active for the
+# Tenstorrent PCIe devices, so mount them only where they exist.
+HUGEPAGE_ARGS=()
+for hugepage_dir in /dev/hugepages /dev/hugepages-1G; do
+  if [[ -d "\${hugepage_dir}" ]]; then
+    HUGEPAGE_ARGS+=(--volume="\${hugepage_dir}:\${hugepage_dir}")
+  fi
+done
+
 # Run the command using container runtime
 
 ${CONTAINER_CLI} run --rm -it \\
   --privileged \\
   --log-driver none \\
-  --volume=/dev/hugepages:/dev/hugepages \\
-  --volume=/dev/hugepages-1G:/dev/hugepages-1G \\
+  "\${HUGEPAGE_ARGS[@]}" \\
   --volume=/lib/modules:/lib/modules \\
   --volume=\${HOME}:/home/user \\
   --device=/dev/tenstorrent:/dev/tenstorrent \\
