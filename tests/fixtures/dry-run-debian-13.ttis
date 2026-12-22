@@ -1,6 +1,6 @@
 {
   "meta": {
-    "schema_version": 1,
+    "schema_version": 2,
     "installer_version": "test",
     "created_at": "2026-01-01T00:00:00Z",
     "distro_id": "debian",
@@ -10,7 +10,6 @@
   "tt_system": {
     "sfpi": "1.2.3",
     "tenstorrent-dkms": "1.2.3",
-    "tenstorrent-tools": "1.2.3",
     "extra-system": "2.3.4"
   },
   "tt_python": {

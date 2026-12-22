@@ -142,6 +142,20 @@ assert_output "${output}" "tt-cli: on (tenstorrent=="
 assert_output "${output}" ", isolated uv tool)"
 assert_no_mutation
 
+# A schema v1 file still imports, but tenstorrent-tools (a core package in v1,
+# dropped in v2) is ignored rather than installed as an extra package.
+bash "${ROOT}/ttis.sh" validate "${FIXTURES}/legacy-v1.ttis" >/dev/null
+output=$(run_installer "${FIXTURES}/os-release-ubuntu-24.04" \
+	--dry-run --versions "${FIXTURES}/legacy-v1.ttis")
+assert_output "${output}" "tenstorrent-dkms=1.2.3"
+assert_output "${output}" "extra-system=2.3.4"
+assert_output "${output}" "ignoring removed package 'tenstorrent-tools'"
+if [[ "${output}" == *"tenstorrent-tools="* ]]; then
+	echo "tenstorrent-tools from a v1 file must not be planned for install" >&2
+	exit 1
+fi
+assert_no_mutation
+
 output=$(run_installer "${FIXTURES}/os-release-ubuntu-24.04" \
 	--dry-run --versions release --update-firmware off)
 assert_output "${output}" "==== DRY-RUN: Installation Preview ===="

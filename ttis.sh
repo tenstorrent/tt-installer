@@ -29,7 +29,11 @@ set -euo pipefail
 # up ttis.sh's standalone argument handling.
 
 # ── Schema version ─────────────────────────────────────────────────────────────
-readonly TTIS_SCHEMA_VERSION=1
+# History:
+#   v1: initial schema; core packages included tenstorrent-tools.
+#   v2: tenstorrent-tools (tt-system-tools) dropped from the core packages.
+# Files with an older schema_version are still accepted on import.
+readonly TTIS_SCHEMA_VERSION=2
 readonly -a TTIS_VALID_RUNTIMES=(podman docker none)
 readonly -a TTIS_VALID_PY_METHODS=(venv global pipx)
 
@@ -48,10 +52,17 @@ readonly -a TTIS_VALID_PY_METHODS=(venv global pipx)
 # To add a package: append one line here.
 readonly -a TTIS_PACKAGE_MAP=(
 	"tenstorrent-dkms|system|_arg_install_kmd|_arg_kmd_version"
-	"tenstorrent-tools|system|_arg_install_hugepages|_arg_systools_version"
 	"sfpi|system|_arg_install_sfpi|_arg_sfpi_version"
 	"tt-smi|python|_arg_install_tt_smi|_arg_smi_version"
 	"tt-flash|python|_arg_install_tt_flash|_arg_flash_version"
+)
+
+# Packages that used to be core and are no longer installed by the installer.
+# Older .ttis files still record them; on import they are ignored rather than
+# treated as extra packages (which would get them installed again).
+# Format per entry: "pkg_name|pkg_type"
+readonly -a TTIS_REMOVED_PACKAGES=(
+	"tenstorrent-tools|system"
 )
 
 # Populated by ttis_import with extra (non-core) packages from a .ttis file.
@@ -315,6 +326,7 @@ ttis_export() {
 
 	# ── Write the complete JSON in one pass ──
 	jq -n \
+		--argjson sv "${TTIS_SCHEMA_VERSION}" \
 		--arg iv "${INSTALLER_VERSION:-unknown}" \
 		--arg ca "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
 		--arg di "${DISTRO_ID:-unknown}" \
@@ -330,7 +342,7 @@ ttis_export() {
 		--argjson py "${py_json}" \
 		'{
 			meta: {
-				schema_version: 1,
+				schema_version: $sv,
 				installer_version: $iv,
 				created_at: $ca,
 				distro_id: $di,
@@ -421,6 +433,10 @@ ttis_import() {
 		for pkg_name in "${keys[@]+"${keys[@]}"}"; do
 			local val flag
 			val=$(_ttis_read "${file}" ".${section}.\"${pkg_name}\"")
+			if [[ " ${TTIS_REMOVED_PACKAGES[*]} " == *" ${pkg_name}|${section_type} "* ]]; then
+				_ttis_log "ignoring removed package '${pkg_name}' (${section}): no longer installed"
+				continue
+			fi
 			if [[ -n "${val}" && "${val}" != "null" ]]; then flag="on"; else flag="off"; val=""; fi
 			all_pkgs+=("${pkg_name}|${flag}|${val}|${section_type}")
 		done
