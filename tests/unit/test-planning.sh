@@ -15,19 +15,16 @@ _arg_python_choice=new-venv
 _arg_reboot_option=ask
 _arg_mode_container=on
 _arg_install_kmd=on
-_arg_install_hugepages=on
 _arg_install_sfpi=on
 normalize_options
 [[ "${_arg_install_container_runtime}" = none ]]
 [[ "${_arg_install_kmd}" = off ]]
-[[ "${_arg_install_hugepages}" = off ]]
 [[ "${_arg_install_sfpi}" = off ]]
 [[ "${_arg_reboot_option}" = never ]]
 
 _arg_install_container_runtime=none
 _arg_mode_container=off
 _arg_install_kmd=on
-_arg_install_hugepages=on
 _arg_install_sfpi=on
 normalize_options
 # These globals are consumed by functions sourced from the generated script.
@@ -39,7 +36,6 @@ resolve_base_packages
 [[ "${BASE_SYSTEM_PACKAGES[*]}" = *"cargo rustc"* ]]
 
 _arg_kmd_version=1.2.3
-_arg_systools_version=2.3.4
 _arg_sfpi_version=""
 _arg_smi_version=3.4.5
 _arg_flash_version=""
@@ -127,7 +123,6 @@ resolve_base_packages
 
 # --- resolve_package_actions: bare names and off flags ---
 _arg_install_kmd=off
-_arg_systools_version=""
 _arg_install_tt_smi=on
 _arg_smi_version=""
 _arg_install_tt_flash=off
@@ -230,7 +225,7 @@ declare RESOLVED_FIRMWARE_ACTION=force-flash RESOLVED_CONTAINER_RUNTIME=docker C
 # shellcheck disable=SC2034
 declare CONTAINER_CLI=docker
 # shellcheck disable=SC2034
-declare _arg_fw_version=1.2.3 _arg_install_hugepages=on \
+declare _arg_fw_version=1.2.3 \
 	_arg_metalium_image_url=ghcr.io/tenstorrent/tt-metal _arg_metalium_image_tag=latest \
 	_arg_install_metalium_container=on _arg_install_metalium_models_container=off \
 	_arg_forge_image_url=ghcr.io/tenstorrent/tt-xla _arg_forge_image_tag=latest \

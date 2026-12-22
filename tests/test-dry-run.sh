@@ -189,7 +189,6 @@ assert_no_mutation
 
 output=$(run_installer "${FIXTURES}/os-release-ubuntu-24.04" \
 	--dry-run --versions rolling --mode-container --update-firmware off)
-assert_output "${output}" "HugePages: off"
 assert_output "${output}" "Containers: runtime=none"
 assert_output "${output}" "Reboot: suppressed (never)"
 assert_no_mutation
@@ -199,6 +198,18 @@ output=$(run_installer "${FIXTURES}/os-release-ubuntu-24.04" \
 	--no-install-metalium-container --no-install-metalium-models-container \
 	--no-install-forge-container)
 assert_output "${output}" "Containers: runtime=none"
+assert_no_mutation
+
+# Options for the removed system tools are still accepted, but only warn.
+output=$(run_installer "${FIXTURES}/os-release-ubuntu-24.04" \
+	--dry-run --versions rolling --update-firmware off \
+	--no-install-hugepages --systools-version 1.2.3 2>&1)
+assert_output "${output}" "--no-install-hugepages is deprecated and has no effect"
+assert_output "${output}" "--systools-version is deprecated and has no effect"
+if [[ "${output}" == *"tenstorrent-tools"* ]]; then
+	echo "deprecated system tools options must not plan tenstorrent-tools" >&2
+	exit 1
+fi
 assert_no_mutation
 
 expect_failure() {

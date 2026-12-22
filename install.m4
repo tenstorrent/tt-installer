@@ -14,7 +14,7 @@ exit 11 #)
 # ARG_VERSION([echo "__INSTALLER_DEVELOPMENT_BUILD__"])
 # ========================= Boolean Arguments =========================
 # ARG_OPTIONAL_BOOLEAN([install-kmd],,[Kernel-Mode-Driver installation],[on])
-# ARG_OPTIONAL_BOOLEAN([install-hugepages],,[Configure HugePages],[on])
+# ARG_OPTIONAL_BOOLEAN([install-hugepages],,[Deprecated, has no effect: the installer no longer configures HugePages],[on])
 # ARG_OPTIONAL_SINGLE([install-container-runtime],,[Container runtime to install: auto (install Docker unless a runtime is already present), podman, docker, none],[auto])
 # ARG_OPTIONAL_BOOLEAN([install-metalium-container],,[Download and install Metalium container],[on])
 # ARG_OPTIONAL_BOOLEAN([install-forge-container],,[Download and install Forge container],[off])
@@ -51,7 +51,7 @@ exit 11 #)
 # ========================= Version Arguments =========================
 # ARG_OPTIONAL_SINGLE([kmd-version],,[Specific version of TT-KMD to install],[])
 # ARG_OPTIONAL_SINGLE([fw-version],,[Specific version of firmware to install],[])
-# ARG_OPTIONAL_SINGLE([systools-version],,[Specific version of system tools to install],[])
+# ARG_OPTIONAL_SINGLE([systools-version],,[Deprecated, has no effect: the installer no longer installs system tools],[])
 # ARG_OPTIONAL_SINGLE([smi-version],,[Specific version of tt-smi to install],[])
 # ARG_OPTIONAL_SINGLE([flash-version],,[Specific version of tt-flash to install],[])
 # ARG_OPTIONAL_SINGLE([topology-version],,[Specific version of tt-topology to install],[])
@@ -65,7 +65,7 @@ exit 11 #)
 
 
 # ========================= Mode Arguments =========================
-# ARG_OPTIONAL_BOOLEAN([mode-container],,[Enable container mode (skips KMD, HugePages, and SFPI, never reboots)],[off])
+# ARG_OPTIONAL_BOOLEAN([mode-container],,[Enable container mode (skips KMD and SFPI, never reboots)],[off])
 # ARG_OPTIONAL_BOOLEAN([mode-non-interactive],,[Enable non-interactive mode (no user prompts)],[off])
 # ARG_OPTIONAL_BOOLEAN([dry-run],,[Preview the installation plan without executing mutations],[off])
 # ARG_OPTIONAL_BOOLEAN([verbose],,[Enable verbose output for debugging])
@@ -91,12 +91,11 @@ if [[ "${_arg_install_container_runtime}" = "no" ]]; then
 	_arg_install_container_runtime="none"
 fi
 
-# If container mode is enabled, disable KMD, HugePages, SFPI, and firmware
+# If container mode is enabled, disable KMD, SFPI, and firmware
 # updates -- none of these are host-oriented actions a container should take
 # shellcheck disable=SC2154
 if [[ "${_arg_mode_container}" = "on" ]]; then
 	_arg_install_kmd="off"
-	_arg_install_hugepages="off" # Both KMD and HugePages must live on the host kernel
 	_arg_install_container_runtime="none" # No container runtime in container
 	_arg_install_sfpi="off"
 	_arg_reboot_option="never" # Do not reboot
@@ -306,7 +305,6 @@ normalize_options() {
 
 	if [[ "${_arg_mode_container}" = "on" ]]; then
 		_arg_install_kmd="off"
-		_arg_install_hugepages="off"
 		_arg_install_container_runtime="none"
 		_arg_install_sfpi="off"
 		_arg_reboot_option="never"
@@ -500,7 +498,6 @@ render_install_plan() {
 	echo "TT system packages: ${SYSTEM_PACKAGES[*]:-none}"
 	echo "Python packages: ${PYTHON_PACKAGES[*]:-none}"
 	echo "tt-cli: ${_arg_install_tt_cli}${tt_cli_detail}"
-	echo "HugePages: ${_arg_install_hugepages}"
 	echo "Firmware: ${RESOLVED_FIRMWARE_ACTION} ${_arg_fw_version:-latest}"
 	echo "Privileged operations: suppressed (sudo, package manager, DKMS, modprobe, tt-flash, reboot)"
 	echo "Containers: runtime=${RESOLVED_CONTAINER_RUNTIME} present=${CONTAINER_RUNTIME_PRESENT} command=${CONTAINER_CLI:-none}"
@@ -1540,6 +1537,15 @@ main() {
 		warn "--export-schema is a developer/CI feature for capturing installer state; it is not needed for a normal install."
 	fi
 
+	# tt-system-tools is no longer installed, so its options do nothing. They
+	# are still accepted so that existing invocations keep working.
+	local deprecated_opt
+	for deprecated_opt in --install-hugepages --no-install-hugepages --systools-version; do
+		if arg_was_passed "${deprecated_opt}"; then
+			warn "${deprecated_opt} is deprecated and has no effect: the installer no longer installs system tools or configures HugePages."
+		fi
+	done
+
 	normalize_options || return 1
 
 	# Resolve state file paths to absolute now, before any cd changes the working directory.
@@ -1559,7 +1565,7 @@ main() {
 	# pinned by the 'release' channel or imported from a .ttis file: capture
 	# them before the import and re-apply them afterwards.
 	declare -A user_versions=()
-	for _ver_var in _arg_kmd_version _arg_fw_version _arg_systools_version \
+	for _ver_var in _arg_kmd_version _arg_fw_version \
 			_arg_smi_version _arg_flash_version _arg_topology_version _arg_sfpi_version; do
 		if [[ -n "${!_ver_var}" ]]; then
 			user_versions["${_ver_var}"]="${!_ver_var}"
@@ -1642,9 +1648,6 @@ main() {
 	fi
 	if [[ "${_arg_install_kmd}" = "off" ]]; then
 		warn "KMD installation will be skipped"
-	fi
-	if [[ "${_arg_install_hugepages}" = "off" ]]; then
-		warn "HugePages setup will be skipped"
 	fi
 	if [[ "${_arg_install_container_runtime}" = "none" ]]; then
 		warn "Container runtime installation will be skipped"
