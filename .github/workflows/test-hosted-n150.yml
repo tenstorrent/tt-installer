@@ -16,10 +16,39 @@ on:
 
 jobs:
   test-hosted-n150:
-    name: Test on hosted N150
-    runs-on: tt-ubuntu-2204-n150-stable
+    name: Test on ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - tt-ubuntu-2204-n150-stable
+          - tt-ubuntu-2204-p150b-stable
+          - tt-ubuntu-2204-p150b-viommu-stable
 
     steps:
+    - name: Host memory diagnostics (EXPERIMENT)
+      run: |
+        set +e
+        echo "── kernel cmdline ──"; cat /proc/cmdline
+        echo "── virtualization ──"; systemd-detect-virt 2>/dev/null; grep -m1 -o hypervisor /proc/cpuinfo
+        echo "── IOMMU groups ──"; ls /sys/kernel/iommu_groups 2>/dev/null | wc -l
+        echo "── IOMMU devices ──"; ls /sys/class/iommu 2>/dev/null
+        echo "── hugepages ──"; grep -i huge /proc/meminfo
+        cat /sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages 2>/dev/null
+        echo "── hugetlbfs mounts ──"; grep hugetlbfs /proc/mounts
+        ls -ld /dev/hugepages /dev/hugepages-1G 2>&1
+        echo "── tenstorrent packages / module ──"
+        dpkg -l | grep -i tenstorrent
+        cat /sys/module/tenstorrent/version 2>/dev/null
+        ls -l /dev/tenstorrent 2>&1
+        for d in /sys/bus/pci/devices/*; do
+          if [ "$(cat "$d/vendor")" = "0x1e52" ]; then
+            echo "TT device $d iommu_group: $(readlink "$d/iommu_group" 2>/dev/null || echo none)"
+          fi
+        done
+        exit 0
+
     - name: Prepare system
       run: |
         # The runners come with docker preinstalled but we want to
@@ -83,7 +112,28 @@ jobs:
         tt-flash --version
         echo "✓ Core smoke tests passed"
 
+    - name: Run tt-metalium workload WITH hugepages mount (EXPERIMENT)
+      if: always()
+      continue-on-error: true
+      run: |
+        METALIUM_IMAGE="ghcr.io/tenstorrent/tt-metal/tt-metalium-ubuntu-22.04-release-amd64:latest-rc"
+        grep hugetlbfs /proc/mounts || true
+        ls -ld /dev/hugepages-1G || { echo "no /dev/hugepages-1G on host; skipping"; exit 0; }
+        sudo docker run --rm \
+          --privileged \
+          --log-driver none \
+          --volume=/dev/hugepages-1G:/dev/hugepages-1G \
+          --volume="${PWD}/tests/metalium-workload.py:/metalium-workload.py:ro" \
+          --device=/dev/tenstorrent:/dev/tenstorrent \
+          --network=host \
+          --security-opt label=disable \
+          --entrypoint python3 \
+          "${METALIUM_IMAGE}" \
+          /metalium-workload.py
+        echo "✓ workload WITH hugepages mount passed"
+
     - name: Run tt-metalium workload
+      if: always()
       run: |
         METALIUM_IMAGE="ghcr.io/tenstorrent/tt-metal/tt-metalium-ubuntu-22.04-release-amd64:latest-rc"
 
