@@ -203,15 +203,20 @@ cannot break `apt-get update` or shadow the new repository:
 - Each changed file keeps a backup next to it: `<file>.bak`, or `<file>.1.bak`,
   `<file>.2.bak`, ... when that name exists. An existing backup is never
   overwritten. apt and dnf ignore these names.
-- Only addresses count: `://ppa.tenstorrent.com` followed by `/`, a blank or the
-  end. The name in a comment line, in a trailing comment of an apt one-line
-  entry, or in the path of another host does not count.
-- Entries that are commented out or turned off (apt `Enabled:` no, false, off, 0;
-  dnf `enabled=` 0, no, false, off) are not touched, so a second run changes nothing.
+- Only addresses count: a URI whose host is `ppa.tenstorrent.com`, also with a
+  port (`ppa.tenstorrent.com:443`) or user info (`user:pass@ppa.tenstorrent.com`).
+  The name in a comment line, in a trailing comment of an apt one-line entry, in
+  the path of another host, or as part of another host name does not count.
+- Entries that are commented out or turned off (apt `Enabled:` no, false, off, 0,
+  disable, without; dnf `enabled=` 0, no, false, off; any case) are not touched,
+  so a second run changes nothing.
 - Not changed, only reported with a warning: a `.sources` or `.repo` file that has
-  the old site and other addresses (also in one entry), and a `.list` file that is
-  a symbolic link (the installer does not edit link targets). Until you turn off
-  the old-site entry in such a file, `apt-get update` or dnf can fail.
+  the old site and other addresses (also in one entry), a `.list` file that is
+  a symbolic link (the installer does not edit link targets), and a source file
+  that the user who runs the installer cannot read (the installer does not read
+  it with sudo, and keeps `tt-pkg-key.asc` because such a file might use it).
+  Until you turn off the old-site entry in such a file, `apt-get update` or dnf
+  can fail.
 
 To install from another repository with the same layout (for example a staging
 repository), set these environment variables:
@@ -224,8 +229,9 @@ repository), set these environment variables:
   because a Cloudsmith key file name holds the key ID and cannot be derived from
   the base URL.
 
-Both values must start with `https://` or `http://` and must not contain blanks
-or control characters. Otherwise the installer stops before it changes anything.
+Both values must start with `https://` or `http://` and must not contain blanks,
+control characters or `#` (apt and dnf read `#` as the start of a comment).
+Otherwise the installer stops before it changes anything.
 With `http://` the installer prints a warning: the key or the packages are then
 not protected in transit. Use `http://` only for a trusted local mirror.
 

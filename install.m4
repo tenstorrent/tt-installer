@@ -1279,12 +1279,16 @@ EOF
 }
 
 # Print why ${1} cannot be used as a package source URL, or nothing if it can.
+# The base URL is written into apt and dnf files and the key URL into dnf files,
+# so a # is refused in both: it would cut the written line or the download URL.
 tt_url_problem () {
 	local bad_chars='[[:space:][:cntrl:]]'
 	if [[ -z "${1}" ]]; then
 		echo "it is empty"
 	elif [[ "${1}" =~ ${bad_chars} ]]; then
 		echo "it has whitespace or control characters"
+	elif [[ "${1}" == *"#"* ]]; then
+		echo "it has a # character (apt and dnf read # as the start of a comment, and curl drops it)"
 	elif [[ "${1}" != https://?* && "${1}" != http://?* ]]; then
 		echo "it does not start with https:// or http://"
 	fi
@@ -1327,19 +1331,24 @@ tt_key_file_ok () {
 }
 
 # awk functions shared by the source file parsers below.
-# has_host(s, h): s has a URI for host h, that is "://h" followed by "/", a
-#   blank or the end of s. "https://mirror/h/..." does not match.
+# has_host(s, h): s has a URI whose host is h. The host is the part after
+#   "://" up to the next "/", blank or the end, without "user[:pass]@" before it
+#   and without ":port" after it. "https://mirror/h/..." and
+#   "https://h.other.example/" do not match.
 # is_off(v, repo): value v turns an entry off. apt (Enabled:) reads no, false,
 #   off, 0, disable and without as false; dnf (enabled=) reads 0, no, false, off.
 # values(v, repo): split a URI field into the array vals, return the count.
 #   deb822 separates values with blanks, dnf with blanks or commas.
 readonly TT_AWK_LIB='
-function has_host(s, h,   p, c) {
-	s = tolower(s); h = "://" tolower(h)
-	while ((p = index(s, h)) > 0) {
-		c = substr(s, p + length(h), 1)
-		if (c == "" || c == "/" || c == " " || c == "\t") return 1
-		s = substr(s, p + 1)
+function has_host(s, h,   p, a, e) {
+	s = tolower(s); h = tolower(h)
+	while ((p = index(s, "://")) > 0) {
+		s = substr(s, p + 3)
+		a = s
+		if ((e = match(a, "[/ \t]")) > 0) a = substr(a, 1, e - 1)
+		sub(/^.*@/, "", a)
+		sub(/:[0-9]*$/, "", a)
+		if (a == h) return 1
 	}
 	return 0
 }
@@ -1358,7 +1367,9 @@ function values(v, repo) {
 # active entry for the URL: a one-line "deb" entry that is not commented out
 # (a trailing "# comment" does not count), or a deb822 stanza of type "deb"
 # whose URIs field has the URL and that is not turned off with "Enabled:".
-# With --with-src, "deb-src" entries count too.
+# With --with-src, "deb-src" entries count too. A file that cannot be read is
+# skipped without a message (the output is a list of files); see
+# tt_unreadable_files and migrate_legacy_tt_repos for those.
 # Usage: tt_active_apt_sources [--with-src] <url> <file>...
 tt_active_apt_sources () {
 	local src=0 url file
@@ -1369,7 +1380,7 @@ tt_active_apt_sources () {
 	url="${1}"
 	shift
 	for file in "$@"; do
-		[[ -f "${file}" ]] || continue
+		[[ -f "${file}" && -r "${file}" ]] || continue
 		case "${file}" in
 			*.sources)
 				awk -v u="${url}" -v src="${src}" "${TT_AWK_LIB}"'
@@ -1461,6 +1472,22 @@ tt_backup_name () {
 	echo "${name}"
 }
 
+# Print each file of ${@} that exists but cannot be read by this user.
+tt_unreadable_files () {
+	local file
+	for file in "$@"; do
+		[[ -f "${file}" && ! -r "${file}" ]] && echo "${file}"
+	done
+	return 0
+}
+
+# Warn that source file ${1} could not be read, so it was not checked. ${2} is
+# the tool that can fail because of it. The file is not read with sudo: the
+# installer only changes files it can check.
+tt_warn_unreadable () {
+	warn "Cannot read ${1} as user $( id -un ), so the installer did not check it for ppa.tenstorrent.com or Tenstorrent entries and did not change it. If it has an active ppa.tenstorrent.com entry, ${2} can fail: turn that entry off by hand."
+}
+
 # Turn off package sources, other than the installer's own files, that still
 # use ppa.tenstorrent.com (for example entries added by hand from old docs), so
 # they cannot break "apt-get update" or shadow the new repo. Active one-line apt
@@ -1480,6 +1507,10 @@ migrate_legacy_tt_repos () {
 	tmp=$( mktemp "${WORKDIR}/tt-sources.XXXXXX" )
 	for file in "${root}/etc/apt/sources.list" "${root}"/etc/apt/sources.list.d/*.list; do
 		[[ -f "${file}" && "${file}" != "${root}/etc/apt/sources.list.d/tenstorrent.list" ]] || continue
+		if [[ ! -r "${file}" ]]; then
+			tt_warn_unreadable "${file}" "apt-get update"
+			continue
+		fi
 		tt_comment_legacy_lines "${file}" "${legacy}" > "${tmp}"
 		# Not cmp: it is not installed on minimal hosts (no diffutils). Only
 		# lines get a prefix, so a lost trailing newline cannot hide a change.
@@ -1499,6 +1530,12 @@ migrate_legacy_tt_repos () {
 
 	for file in "${root}"/etc/apt/sources.list.d/*.sources "${root}"/etc/yum.repos.d/*.repo; do
 		[[ -f "${file}" && "${file}" != "${root}/etc/yum.repos.d/tenstorrent.repo" ]] || continue
+		tool="apt-get update"
+		[[ "${file}" = *.repo ]] && tool="dnf"
+		if [[ ! -r "${file}" ]]; then
+			tt_warn_unreadable "${file}" "${tool}"
+			continue
+		fi
 		case "$( tt_repo_file_state "${file}" "${legacy}" )" in
 			legacy)
 				backup=$( tt_backup_name "${file}" )
@@ -1506,8 +1543,6 @@ migrate_legacy_tt_repos () {
 				warn "Turned off ${file}, which used ppa.tenstorrent.com (moved to ${backup})"
 				;;
 			mixed)
-				tool="apt-get update"
-				[[ "${file}" = *.repo ]] && tool="dnf"
 				warn "${file} has active entries for ppa.tenstorrent.com and for other repositories, so the installer did not change it. ${tool} can fail while the ppa.tenstorrent.com entry stays active. Remove the ppa.tenstorrent.com address from ${file} by hand, or turn its entry off ('Enabled: no' in a .sources stanza, 'enabled=0' in a .repo section)."
 				;;
 		esac
@@ -1579,9 +1614,11 @@ install_tt_repos () {
 			fi
 
 			# Remove the old listing's key only when that listing was ours and no
-			# active apt source still uses the key.
+			# active apt source still uses the key. A source file that cannot be
+			# read might use it, so the key is kept then.
 			key_users=$( tt_active_apt_sources --with-src "${TT_LEGACY_APT_KEYRING}" "${apt_sources[@]}"
-				grep -ls "${TT_LEGACY_APT_KEYRING}" "${apt_d}"/*.sources || true )
+				grep -ls "${TT_LEGACY_APT_KEYRING}" "${apt_d}"/*.sources || true
+				tt_unreadable_files "${root}/etc/apt/sources.list" "${apt_d}"/*.list "${apt_d}"/*.sources || true )
 			if [[ "${legacy_list}" = "on" && -f "${root}${TT_LEGACY_APT_KEYRING}" && -z "${key_users}" ]]; then
 				log "Removing the unused ppa.tenstorrent.com key ${root}${TT_LEGACY_APT_KEYRING}"
 				sudo rm -f "${root}${TT_LEGACY_APT_KEYRING}"
@@ -2291,7 +2328,8 @@ if [[ "${INSTALLER_SOURCE_ONLY}" = "1" ]]; then
 		qb2_hello_world_fix_needed qb2_upgrade_prompt_fix_needed \
 		tt_apt_suite tt_pkg_source tt_key_file_ok tt_active_apt_sources \
 		tt_check_pkg_source tt_repo_file_state migrate_legacy_tt_repos \
-		tt_url_problem tt_comment_legacy_lines tt_backup_name install_tt_repos
+		tt_url_problem tt_comment_legacy_lines tt_backup_name install_tt_repos \
+		tt_unreadable_files tt_warn_unreadable
 fi
 
 # Start installation unless the generated script is being sourced by a test.

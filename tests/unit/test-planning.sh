@@ -439,7 +439,8 @@ rm -rf -- "${mroot}"
 check_src() {
 	env "$@" bash -c "INSTALLER_SOURCE_ONLY=1 source '${INSTALLER}'; tt_check_pkg_source" 2>&1
 }
-for bad in $'https://staging.example/tt\nx' "https://staging.example/a b" $'https://staging.example/\tx' "/" "-o/tmp/x" "ftp://staging.example/tt"; do
+for bad in $'https://staging.example/tt\nx' "https://staging.example/a b" $'https://staging.example/\tx' "/" "-o/tmp/x" "ftp://staging.example/tt" \
+	"https://staging.example/tt#x"; do
 	rc=0
 	out=$(check_src TT_INSTALLER_REPO_BASE_URL="${bad}" TT_INSTALLER_REPO_KEY_URL="${staging}/key.asc") || rc=$?
 	[[ "${rc}" -ne 0 && "${out}" == *"TT_INSTALLER_REPO_BASE_URL cannot be used: "* ]]
@@ -454,6 +455,11 @@ out=$(check_src TT_INSTALLER_REPO_BASE_URL="https://a b" TT_INSTALLER_REPO_KEY_U
 [[ "${out}" == *"it has whitespace or control characters"* ]]
 out=$(check_src TT_INSTALLER_REPO_KEY_URL="-o/tmp/x") || true
 [[ "${out}" == *"it does not start with https:// or http://"* ]]
+# apt cuts a written line at "#", and curl drops it: refused in both values
+out=$(check_src TT_INSTALLER_REPO_BASE_URL="https://staging.example/tt#x" TT_INSTALLER_REPO_KEY_URL="${staging}/key.asc") || true
+[[ "${out}" == *"TT_INSTALLER_REPO_BASE_URL cannot be used: it has a # character"* ]]
+out=$(check_src TT_INSTALLER_REPO_KEY_URL="${staging}/key.asc#x") || true
+[[ "${out}" == *"TT_INSTALLER_REPO_KEY_URL cannot be used: it has a # character"* ]]
 # http:// is allowed (local mirrors), with a warning for each value
 out=$(check_src TT_INSTALLER_REPO_BASE_URL="http://mirror.local/tt" TT_INSTALLER_REPO_KEY_URL="http://mirror.local/key.asc")
 [[ "${out}" == *"TT_INSTALLER_REPO_KEY_URL uses http://, so the signing key is not protected in transit"* ]]
@@ -478,6 +484,19 @@ printf '%s\n' "[a]" "baseurl=https://other.example/f # ppa.tenstorrent.com" "; b
 [[ "$(tt_repo_file_state "${hroot}/comma.repo" ppa.tenstorrent.com)" = mixed ]]
 [[ "$(tt_repo_file_state "${hroot}/fold.repo" ppa.tenstorrent.com)" = mixed ]]
 [[ "$(tt_repo_file_state "${hroot}/note.repo" ppa.tenstorrent.com)" = none ]]
+# A port after the host and user info before it still name the host
+printf '%s\n' "Types: deb" "URIs: https://user@ppa.tenstorrent.com:8443/u" "Suites: noble" > "${hroot}/port.sources"
+printf '%s\n' "[a]" "baseurl=https://u:p@ppa.tenstorrent.com:443/f" > "${hroot}/port.repo"
+[[ "$(tt_repo_file_state "${hroot}/port.sources" ppa.tenstorrent.com)" = legacy ]]
+[[ "$(tt_repo_file_state "${hroot}/port.repo" ppa.tenstorrent.com)" = legacy ]]
+port_line="deb https://ppa.tenstorrent.com:443/ubuntu noble main"
+user_line="deb https://u:p@ppa.tenstorrent.com/ubuntu noble main"
+suffix_line="deb https://ppa.tenstorrent.com.evil.example/ubuntu noble main"
+mirror_line="deb http://mirror.corp/ppa.tenstorrent.com/ubuntu noble main"
+printf '%s\n' "${port_line}" "${user_line}" "${suffix_line}" "${mirror_line}" > "${hroot}/port.list"
+[[ "$(tt_comment_legacy_lines "${hroot}/port.list" ppa.tenstorrent.com)" = "$(printf '%s\n' \
+	"# tt-installer: ppa.tenstorrent.com is replaced: ${port_line}" "# tt-installer: ppa.tenstorrent.com is replaced: ${user_line}" \
+	"${suffix_line}" "${mirror_line}")" ]]
 comment_line="deb http://archive.ubuntu.com/ubuntu noble main # was ppa.tenstorrent.com"
 path_line="deb http://mirror.corp/ppa.tenstorrent.com/ubuntu noble main"
 comment_url_line="deb http://archive.ubuntu.com/ubuntu noble main # was https://ppa.tenstorrent.com/ubuntu"
@@ -603,6 +622,40 @@ out=$(DISTRO_ID=ubuntu VERSION_CODENAME=noble install_tt_repos "${iroot}" 2>&1)
 fake_key=good
 DISTRO_ID=fedora VERSION_ID=43 install_tt_repos "${iroot}" > /dev/null 2>&1
 [[ "$(grep -c "^baseurl=${cs_url}/rpm/fedora/43/" "${iroot}/etc/yum.repos.d/tenstorrent.repo")" -eq 2 ]]
+# A source file this user cannot read is skipped with a warning, not read with
+# sudo, and keeps the old key in place. Root can read any file, so this needs a
+# non-root user.
+if [[ "${EUID}" -ne 0 ]]; then
+	uroot=$(mktemp -d)
+	u_apt="${uroot}/etc/apt/sources.list.d"
+	mkdir -p "${u_apt}" "${uroot}/etc/apt/keyrings" "${uroot}/etc/yum.repos.d"
+	printf '%s\n' "${legacy_deb}" > "${u_apt}/tenstorrent.list"
+	printf '%s\n' "${legacy_deb}" > "${u_apt}/private.list"
+	printf '%s\n' "Types: deb" "URIs: https://ppa.tenstorrent.com/ubuntu/" "Suites: noble" > "${u_apt}/private.sources"
+	printf '%s\n' "[tt-old]" "baseurl=https://ppa.tenstorrent.com/fedora" > "${uroot}/etc/yum.repos.d/private.repo"
+	: > "${uroot}/etc/apt/keyrings/tt-pkg-key.asc"
+	chmod 000 "${u_apt}/private.list" "${u_apt}/private.sources" "${uroot}/etc/yum.repos.d/private.repo"
+	[[ "$(tt_unreadable_files "${u_apt}/private.list" "${u_apt}/tenstorrent.list" "${u_apt}/missing.list")" = "${u_apt}/private.list" ]]
+	[[ -z "$(tt_active_apt_sources ppa.tenstorrent.com "${u_apt}/private.list" "${u_apt}/private.sources" 2>&1)" ]]
+	rc=0
+	out=$(migrate_legacy_tt_repos "${uroot}" 2>&1) || rc=$?
+	[[ "${rc}" -eq 0 ]]
+	for f in "${u_apt}/private.list" "${u_apt}/private.sources" "${uroot}/etc/yum.repos.d/private.repo"; do
+		[[ "${out}" == *"Cannot read ${f} as user $(id -un), so the installer did not check it"* ]]
+		[[ -f "${f}" && ! -e "${f}.bak" ]]
+	done
+	[[ "${out}" == *"private.list as user"*"apt-get update can fail"* && "${out}" == *"private.repo as user"*"dnf can fail"* ]]
+	[[ "${out}" != *"awk:"* ]]
+	fake_key=good
+	rc=0
+	out=$(DISTRO_ID=ubuntu VERSION_CODENAME=noble install_tt_repos "${uroot}" 2>&1) || rc=$?
+	[[ "${rc}" -eq 0 && "$(cat "${u_apt}/tenstorrent.list")" = "${cs_deb}/ubuntu noble main" ]]
+	[[ -f "${uroot}/etc/apt/keyrings/tt-pkg-key.asc" && "${out}" != *"Removing the unused"* ]]
+	chmod 600 "${u_apt}/private.list" "${u_apt}/private.sources" "${uroot}/etc/yum.repos.d/private.repo"
+	rm -rf -- "${uroot}"
+else
+	echo "skipped: unreadable source file checks need a non-root user"
+fi
 rm -rf -- "${iroot}" "${WORKDIR}"
 unset -f curl apt_get isnap check_src
 unset -f sudo active snapshot src_vars
