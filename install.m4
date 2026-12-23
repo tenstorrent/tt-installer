@@ -158,8 +158,19 @@ readonly METALIUM_MODELS_IMAGE_TAG="latest-rc"
 
 # Tenstorrent package repository (Cloudsmith tenstorrent/main) and its signing
 # key. It replaces ppa.tenstorrent.com, which older installers used.
-readonly TT_PKG_REPO_URL="https://dl.cloudsmith.io/public/tenstorrent/main"
-readonly TT_PKG_KEY_URL="${TT_PKG_REPO_URL}/gpg.A10C91B6048E337B.key"
+# TT_INSTALLER_REPO_BASE_URL and TT_INSTALLER_REPO_KEY_URL point a run at another
+# repo with the same layout (e.g. a staging repo). The key URL is derived only
+# for the default base URL: a Cloudsmith key file name holds the key ID, so for
+# any other base URL the key URL must be given (tt_check_pkg_source fails).
+readonly TT_PKG_DEFAULT_REPO_URL="https://dl.cloudsmith.io/public/tenstorrent/main"
+readonly TT_PKG_DEFAULT_KEY_URL="${TT_PKG_DEFAULT_REPO_URL}/gpg.A10C91B6048E337B.key"
+TT_PKG_REPO_URL="${TT_INSTALLER_REPO_BASE_URL:-${TT_PKG_DEFAULT_REPO_URL}}"
+TT_PKG_REPO_URL="${TT_PKG_REPO_URL%/}"
+TT_PKG_KEY_URL="${TT_INSTALLER_REPO_KEY_URL:-}"
+if [[ -z "${TT_PKG_KEY_URL}" && "${TT_PKG_REPO_URL}" = "${TT_PKG_DEFAULT_REPO_URL}" ]]; then
+	TT_PKG_KEY_URL="${TT_PKG_DEFAULT_KEY_URL}"
+fi
+readonly TT_PKG_REPO_URL TT_PKG_KEY_URL
 readonly TT_APT_KEYRING="/etc/apt/keyrings/tenstorrent-main.asc"
 # Key file that older installers wrote for ppa.tenstorrent.com
 readonly TT_LEGACY_APT_KEYRING="/etc/apt/keyrings/tt-pkg-key.asc"
@@ -1266,35 +1277,115 @@ gpgkey=${TT_PKG_KEY_URL}
 EOF
 }
 
+# Fail with a clear message when the package source overrides are incomplete.
+tt_check_pkg_source () {
+	if [[ -z "${TT_PKG_KEY_URL}" ]]; then
+		error "TT_INSTALLER_REPO_BASE_URL is set to ${TT_PKG_REPO_URL}, but TT_INSTALLER_REPO_KEY_URL is not set. The signing key URL cannot be derived from a non-default base URL: set TT_INSTALLER_REPO_KEY_URL too."
+		return 1
+	fi
+	if [[ "${TT_PKG_REPO_URL}" != "${TT_PKG_DEFAULT_REPO_URL}" || "${TT_PKG_KEY_URL}" != "${TT_PKG_DEFAULT_KEY_URL}" ]]; then
+		warn "Using package repository ${TT_PKG_REPO_URL} with signing key ${TT_PKG_KEY_URL} (set by TT_INSTALLER_REPO_BASE_URL / TT_INSTALLER_REPO_KEY_URL)"
+	fi
+}
+
 # True when file ${1} is a non-empty ASCII-armored OpenPGP public key, so an
 # empty body or an HTML error page served with HTTP 200 is not installed as a key.
 tt_key_file_ok () {
 	[[ -s "${1}" ]] && grep -q -- "-----BEGIN PGP PUBLIC KEY BLOCK-----" "${1}"
 }
 
-# Print each apt source file (from the files given after ${1}) that has an
-# active entry for URL ${1}: a one-line "deb" entry that is not commented out,
-# or a deb822 stanza whose URIs field has the URL and that has no "Enabled: no".
+# Print each apt source file (from the files given after the URL) that has an
+# active entry for the URL: a one-line "deb" entry that is not commented out,
+# or a deb822 stanza of type "deb" whose URIs field has the URL and that has no
+# "Enabled: no". With --with-src, "deb-src" entries count too.
+# Usage: tt_active_apt_sources [--with-src] <url> <file>...
 tt_active_apt_sources () {
-	local url="${1}" file
+	local src=0 url file
+	if [[ "${1}" = "--with-src" ]]; then
+		src=1
+		shift
+	fi
+	url="${1}"
 	shift
 	for file in "$@"; do
 		[[ -f "${file}" ]] || continue
 		case "${file}" in
 			*.sources)
-				awk -v u="${url}" 'BEGIN { RS = "" } {
-					n = split($0, line, "\n"); uri = 0; off = 0
+				awk -v u="${url}" -v src="${src}" 'BEGIN { RS = "" } {
+					n = split($0, line, "\n"); uri = 0; off = 0; typ = 0
 					for (i = 1; i <= n; i++) {
 						l = tolower(line[i])
 						if (l ~ /^uris:/ && index(line[i], u)) uri = 1
 						if (l ~ /^enabled:[ \t]*no/) off = 1
+						if (l ~ /^types:/ && (l ~ /[: \t]deb([ \t]|$)/ || (src && l ~ /deb-src/))) typ = 1
 					}
-					if (uri && !off) found = 1
+					if (uri && typ && !off) found = 1
 				} END { exit !found }' "${file}" && echo "${file}"
 				;;
 			*)
-				awk -v u="${url}" '$1 == "deb" && index($0, u) { found = 1 } END { exit !found }' "${file}" \
-					&& echo "${file}"
+				awk -v u="${url}" -v src="${src}" '($1 == "deb" || (src && $1 == "deb-src")) && index($0, u) { found = 1 }
+					END { exit !found }' "${file}" && echo "${file}"
+				;;
+		esac
+	done
+	return 0
+}
+
+# Print the state of a deb822 .sources file or a dnf .repo file ${1} for host
+# ${2}: "legacy" when all its active entries use the host, "mixed" when it has
+# active entries for the host and for other hosts, "none" otherwise. An entry
+# is a deb822 stanza or a .repo section; it is active unless it has
+# "Enabled: no" or "enabled=0". Comment lines never count.
+tt_repo_file_state () {
+	local repo=0
+	[[ "${1}" = *.repo ]] && repo=1
+	awk -v h="${2}" -v repo="${repo}" '
+		function end_entry() {
+			if (url && !off) { if (hit) legacy = 1; else other = 1 }
+			url = 0; hit = 0; off = 0
+		}
+		# sprintf("%c", 91) is an opening bracket. A literal one here would unbalance argbash (m4) quoting.
+		{ l = tolower($0); t = l; sub(/^[ \t]+/, "", t) }
+		repo && substr(t, 1, 1) == sprintf("%c", 91) { end_entry(); next }
+		!repo && l ~ /^[ \t]*$/ { end_entry(); next }
+		l ~ /^[ \t]*#/ { next }
+		repo && l ~ /^[ \t]*(baseurl|mirrorlist|metalink)[ \t]*=/ { url = 1; if (index($0, h)) hit = 1 }
+		repo && l ~ /^[ \t]*enabled[ \t]*=[ \t]*0/ { off = 1 }
+		!repo && l ~ /^uris:/ { url = 1; if (index($0, h)) hit = 1 }
+		!repo && l ~ /^enabled:[ \t]*no/ { off = 1 }
+		END { end_entry(); print (legacy && other) ? "mixed" : (legacy ? "legacy" : "none") }
+	' "${1}"
+}
+
+# Turn off package sources, other than the installer's own files, that still
+# use ppa.tenstorrent.com (for example entries added by hand from old docs), so
+# they cannot break "apt-get update" or shadow the new repo. Active one-line apt
+# entries are commented out; a deb822 .sources or dnf .repo file whose active
+# entries all use the old site is moved aside. Each changed file keeps a .bak
+# copy, which apt and dnf ignore. Entries that are already commented out or
+# disabled are left alone, so a second run changes nothing. A .sources or .repo
+# file that mixes the old site with other repos is not changed, only reported.
+# The idea and the file handling come from tenstorrent/tt-installer#192.
+# $1: optional filesystem root prefix (tests)
+migrate_legacy_tt_repos () {
+	local root="${1:-}" file
+	local legacy="ppa.tenstorrent.com"
+
+	while IFS= read -r file; do
+		[[ "${file}" = "${root}/etc/apt/sources.list.d/tenstorrent.list" ]] && continue
+		sudo sed -i.bak -E "/^[[:space:]]*deb(-src)?[[:space:]].*ppa\.tenstorrent\.com/ s/^/# tt-installer: ppa.tenstorrent.com is replaced: /" "${file}"
+		warn "Turned off the ppa.tenstorrent.com entries in ${file} (backup: ${file}.bak)"
+	done < <( tt_active_apt_sources --with-src "${legacy}" "${root}/etc/apt/sources.list" "${root}"/etc/apt/sources.list.d/*.list )
+
+	for file in "${root}"/etc/apt/sources.list.d/*.sources "${root}"/etc/yum.repos.d/*.repo; do
+		[[ -f "${file}" && "${file}" != "${root}/etc/yum.repos.d/tenstorrent.repo" ]] || continue
+		case "$( tt_repo_file_state "${file}" "${legacy}" )" in
+			legacy)
+				sudo mv -f "${file}" "${file}.bak"
+				warn "Turned off ${file}, which used ppa.tenstorrent.com (moved to ${file}.bak)"
+				;;
+			mixed)
+				warn "${file} uses ppa.tenstorrent.com and other repos, so it was not changed. Turn off its ppa.tenstorrent.com entries by hand."
 				;;
 		esac
 	done
@@ -1307,7 +1398,8 @@ install_tt_repos () {
 	local key_tmp
 	local apt_list="/etc/apt/sources.list.d/tenstorrent.list"
 	local legacy_list="off"
-	local other_sources stale_sources
+	local other_sources key_users
+	migrate_legacy_tt_repos ""
 	case "${DISTRO_ID}" in
 		"ubuntu"|"debian")
 			# The listing replaces the ppa.tenstorrent.com listing that older
@@ -1345,16 +1437,12 @@ install_tt_repos () {
 			fi
 
 			# Remove the old listing's key only when that listing was ours and no
-			# other apt source still uses the key.
-			if [[ "${legacy_list}" = "on" && -f "${TT_LEGACY_APT_KEYRING}" ]] && \
-				! grep -rqs "${TT_LEGACY_APT_KEYRING}" /etc/apt/sources.list /etc/apt/sources.list.d/; then
+			# active apt source still uses the key.
+			key_users=$( tt_active_apt_sources --with-src "${TT_LEGACY_APT_KEYRING}" "${apt_sources[@]}"
+				grep -ls "${TT_LEGACY_APT_KEYRING}" /etc/apt/sources.list.d/*.sources || true )
+			if [[ "${legacy_list}" = "on" && -f "${TT_LEGACY_APT_KEYRING}" && -z "${key_users}" ]]; then
 				log "Removing the unused ppa.tenstorrent.com key ${TT_LEGACY_APT_KEYRING}"
 				sudo rm -f "${TT_LEGACY_APT_KEYRING}"
-			fi
-
-			stale_sources=$( tt_active_apt_sources "ppa.tenstorrent.com" "${apt_sources[@]}" )
-			if [[ -n "${stale_sources}" ]]; then
-				warn "Other apt sources still use ppa.tenstorrent.com, which this installer no longer uses: ${stale_sources//$'\n'/ }"
 			fi
 
 			apt_get update
@@ -1632,6 +1720,7 @@ main() {
 	fi
 
 	normalize_options || return 1
+	tt_check_pkg_source || return 1
 
 	# Resolve state file paths to absolute now, before any cd changes the working directory.
 	if [[ -n "${_arg_export_schema:-}" && "${_arg_export_schema}" != /* ]]; then
@@ -2064,7 +2153,8 @@ if [[ "${INSTALLER_SOURCE_ONLY}" = "1" ]]; then
 		resolve_container_runtime resolve_firmware_action \
 		render_install_plan render_qb2_fix_plan qb2_legacy_iso_install \
 		qb2_hello_world_fix_needed qb2_upgrade_prompt_fix_needed \
-		tt_apt_suite tt_pkg_source tt_key_file_ok tt_active_apt_sources
+		tt_apt_suite tt_pkg_source tt_key_file_ok tt_active_apt_sources \
+		tt_check_pkg_source tt_repo_file_state migrate_legacy_tt_repos
 fi
 
 # Start installation unless the generated script is being sourced by a test.

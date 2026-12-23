@@ -342,4 +342,97 @@ EOF
 	"${apt_tmp}/disabled.sources" "${apt_tmp}/enabled.sources" | wc -l)" -eq 2 ]]
 rm -rf "${apt_tmp}"
 
+# deb-src entries count only with --with-src; deb822 stanzas need a matching Types.
+src_tmp=$(mktemp -d)
+printf '%s\n' "deb-src ${cs_url}/deb/ubuntu noble main" > "${src_tmp}/src.list"
+printf '%s\n' "Types: deb-src" "URIs: ${cs_url}/deb/ubuntu" "Suites: noble" > "${src_tmp}/src.sources"
+[[ -z "$(tt_active_apt_sources "${cs_url}/deb" "${src_tmp}/src.list" "${src_tmp}/src.sources")" ]]
+[[ "$(tt_active_apt_sources --with-src "${cs_url}/deb" "${src_tmp}/src.list" "${src_tmp}/src.sources" | wc -l)" -eq 2 ]]
+rm -rf "${src_tmp}"
+
+# Package source overrides: read from the environment when install.sh is loaded.
+src_vars() {
+	env "$@" bash -c "INSTALLER_SOURCE_ONLY=1 source '${INSTALLER}'; echo \"\${TT_PKG_REPO_URL} \${TT_PKG_KEY_URL}\""
+}
+staging="https://staging.example/tt"
+[[ "$(src_vars)" = "${cs_url} ${cs_key}" ]]
+[[ "$(src_vars TT_INSTALLER_REPO_BASE_URL="${cs_url}/" TT_INSTALLER_REPO_KEY_URL="${cs_key}")" = "${cs_url} ${cs_key}" ]]
+# The key URL is derived only for the default base URL
+[[ "$(src_vars TT_INSTALLER_REPO_BASE_URL="${cs_url}/")" = "${cs_url} ${cs_key}" ]]
+[[ "$(src_vars TT_INSTALLER_REPO_BASE_URL="${staging}/" TT_INSTALLER_REPO_KEY_URL="${staging}/key.asc")" = "${staging} ${staging}/key.asc" ]]
+[[ "$(src_vars TT_INSTALLER_REPO_BASE_URL="${staging}")" = "${staging} " ]]
+[[ "$(src_vars TT_INSTALLER_REPO_KEY_URL="${staging}/key.asc")" = "${cs_url} ${staging}/key.asc" ]]
+[[ -z "$(tt_check_pkg_source)" ]]
+rc=0
+out=$(TT_INSTALLER_REPO_BASE_URL="${staging}" bash -c "INSTALLER_SOURCE_ONLY=1 source '${INSTALLER}'; tt_check_pkg_source" 2>&1) || rc=$?
+[[ "${rc}" -ne 0 && "${out}" == *"set TT_INSTALLER_REPO_KEY_URL too"* ]]
+out=$(TT_INSTALLER_REPO_BASE_URL="${staging}" TT_INSTALLER_REPO_KEY_URL="${staging}/key.asc" bash -c \
+	"INSTALLER_SOURCE_ONLY=1 source '${INSTALLER}'; tt_check_pkg_source
+	DISTRO_ID=debian VERSION_CODENAME=trixie tt_pkg_source; DISTRO_ID=fedora VERSION_ID=43 tt_pkg_source")
+[[ "${out}" == *"Using package repository ${staging} with signing key ${staging}/key.asc"* ]]
+[[ "${out}" == *"deb [signed-by=/etc/apt/keyrings/tenstorrent-main.asc] ${staging}/deb/debian trixie main"* ]]
+[[ "${out}" == *"baseurl=${staging}/rpm/fedora/43/\$basearch"* ]]
+[[ "${out}" == *"gpgkey=${staging}/key.asc"* ]]
+[[ "${out}" != *"dl.cloudsmith.io"* ]]
+
+# migrate_legacy_tt_repos: turn off other ppa.tenstorrent.com sources.
+# shellcheck disable=SC2317,SC2329
+sudo() { "$@"; }
+mroot=$(mktemp -d)
+mkdir -p "${mroot}/etc/apt/sources.list.d" "${mroot}/etc/yum.repos.d"
+legacy_deb="deb [signed-by=/etc/apt/keyrings/tt-pkg-key.asc] https://ppa.tenstorrent.com/ubuntu/ noble main"
+other_deb="deb http://archive.ubuntu.com/ubuntu noble main"
+apt_d="${mroot}/etc/apt/sources.list.d"
+yum_d="${mroot}/etc/yum.repos.d"
+printf '%s\n' "${other_deb}" "${legacy_deb}" "deb-src https://ppa.tenstorrent.com/ubuntu/ noble main" > "${mroot}/etc/apt/sources.list"
+printf '%s\n' "${legacy_deb}" > "${apt_d}/tenstorrent.list"
+printf '%s\n' "# ${legacy_deb}" "${other_deb}" > "${apt_d}/commented.list"
+printf '%s\n' "${other_deb}" > "${apt_d}/other.list"
+printf '%s\n' "Types: deb" "URIs: https://ppa.tenstorrent.com/ubuntu/" "Suites: noble" > "${apt_d}/legacy.sources"
+printf '%s\n' "Types: deb" "URIs: https://ppa.tenstorrent.com/ubuntu/" "Suites: noble" "" \
+	"Types: deb" "URIs: http://archive.ubuntu.com/ubuntu" "Suites: noble" > "${apt_d}/mixed.sources"
+printf '%s\n' "Types: deb" "URIs: https://ppa.tenstorrent.com/ubuntu/" "Suites: noble" "Enabled: no" > "${apt_d}/disabled.sources"
+printf '%s\n' "[tt-old]" "baseurl=https://ppa.tenstorrent.com/fedora" > "${yum_d}/tt-old.repo"
+printf '%s\n' "[tt-old]" "baseurl=https://ppa.tenstorrent.com/fedora" "" "[x]" "baseurl=https://example.org/x" > "${yum_d}/mixed.repo"
+printf '%s\n' "[tt-off]" "baseurl=https://ppa.tenstorrent.com/fedora" "enabled=0" > "${yum_d}/off.repo"
+printf '%s\n' "[fedora]" "baseurl=https://example.org/fedora" > "${yum_d}/fedora.repo"
+printf '%s\n' "[Tenstorrent]" "baseurl=https://ppa.tenstorrent.com/fedora" > "${yum_d}/tenstorrent.repo"
+[[ "$(tt_repo_file_state "${apt_d}/legacy.sources" ppa.tenstorrent.com)" = legacy ]]
+[[ "$(tt_repo_file_state "${apt_d}/mixed.sources" ppa.tenstorrent.com)" = mixed ]]
+[[ "$(tt_repo_file_state "${apt_d}/disabled.sources" ppa.tenstorrent.com)" = none ]]
+[[ "$(tt_repo_file_state "${yum_d}/mixed.repo" ppa.tenstorrent.com)" = mixed ]]
+[[ "$(tt_repo_file_state "${yum_d}/off.repo" ppa.tenstorrent.com)" = none ]]
+
+migrate_out=$(migrate_legacy_tt_repos "${mroot}")
+active() { grep -vE '^[[:space:]]*#' "$1"; }
+# Old-site lines (deb and deb-src) are commented out, other lines stay, a backup is kept
+[[ "$(active "${mroot}/etc/apt/sources.list")" = "${other_deb}" ]]
+[[ "$(wc -l < "${mroot}/etc/apt/sources.list")" -eq 3 ]]
+grep -qxF "${legacy_deb}" "${mroot}/etc/apt/sources.list.bak"
+[[ "${migrate_out}" == *"Turned off the ppa.tenstorrent.com entries in ${mroot}/etc/apt/sources.list "* ]]
+# Files with no active old-site entry, and the installer's own files, are not touched
+[[ "$(cat "${apt_d}/commented.list")" = "$(printf '%s\n' "# ${legacy_deb}" "${other_deb}")" ]]
+[[ "$(cat "${apt_d}/tenstorrent.list")" = "${legacy_deb}" ]]
+for kept in "${apt_d}/commented.list" "${apt_d}/other.list" "${apt_d}/tenstorrent.list" "${apt_d}/disabled.sources" \
+	"${apt_d}/mixed.sources" "${yum_d}/mixed.repo" "${yum_d}/off.repo" "${yum_d}/fedora.repo" "${yum_d}/tenstorrent.repo"; do
+	[[ -f "${kept}" && ! -e "${kept}.bak" ]]
+done
+# Files whose active entries all use the old site are moved aside
+[[ ! -e "${apt_d}/legacy.sources" && -f "${apt_d}/legacy.sources.bak" ]]
+[[ ! -e "${yum_d}/tt-old.repo" && -f "${yum_d}/tt-old.repo.bak" ]]
+[[ "${migrate_out}" == *"Turned off ${apt_d}/legacy.sources"* ]]
+[[ "${migrate_out}" == *"Turned off ${yum_d}/tt-old.repo"* ]]
+# Mixed files are reported, not changed
+[[ "${migrate_out}" == *"${apt_d}/mixed.sources uses ppa.tenstorrent.com and other repos"* ]]
+[[ "${migrate_out}" == *"${yum_d}/mixed.repo uses ppa.tenstorrent.com and other repos"* ]]
+[[ "$(grep -c "Turned off" <<< "${migrate_out}")" -eq 3 ]]
+# Idempotent: a second run turns nothing off and changes no file
+snapshot() { (cd "${mroot}" && find . -type f -print0 | sort -z | xargs -0 cksum); }
+before=$(snapshot)
+migrate_out=$(migrate_legacy_tt_repos "${mroot}")
+[[ "${migrate_out}" != *"Turned off"* ]]
+[[ "$(snapshot)" = "${before}" ]]
+rm -rf -- "${mroot}"
+unset -f sudo active snapshot src_vars
+
 echo -e "\033[0;32mTests passed!\033[0m"

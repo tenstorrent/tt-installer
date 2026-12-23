@@ -26,7 +26,7 @@ Running `tt-smi` launches the interface where you can see your hardware status a
 ## Full List of Functions
 tt-installer performs the following actions on your system:
 1. Installs base packages the software stack depends on
-2. Adds the Tenstorrent package repository (Cloudsmith, `https://dl.cloudsmith.io/public/tenstorrent/main/`) to your package manager. It replaces the `ppa.tenstorrent.com` source that older versions of the installer added.
+2. Adds the Tenstorrent package repository (Cloudsmith, `https://dl.cloudsmith.io/public/tenstorrent/main/`) to your package manager. It replaces the `ppa.tenstorrent.com` source that older versions of the installer added. See [Package repositories](#package-repositories).
 3. Installs Tenstorrent software from the package repository, including:
    - Kernel-Mode Driver (KMD)
    - System tools and HugePages configuration
@@ -169,6 +169,45 @@ pinned version is below the installed one through `dnf downgrade` (dnf's
 `install` command cannot downgrade a package).
 
 Note that the installer requires superuser (sudo) permisssions to install packages, add DKMS modules, and configure hugepages.
+
+### Package repositories
+Tenstorrent system packages (tenstorrent-dkms, tenstorrent-tools, sfpi) come
+from the Cloudsmith repository `https://dl.cloudsmith.io/public/tenstorrent/main`,
+which replaces the older `ppa.tenstorrent.com`. The installer sets the repository
+up before it installs any package:
+
+- Ubuntu/Debian: `/etc/apt/sources.list.d/tenstorrent.list` with
+  `deb [signed-by=/etc/apt/keyrings/tenstorrent-main.asc] <base URL>/deb/<ubuntu|debian> <suite> main`.
+  The signing key is downloaded on every run and installed only if the download
+  is an OpenPGP public key; otherwise the installer stops and changes nothing.
+  If another apt file already has an active entry for the repository (for example
+  the one Cloudsmith's setup script writes), the installer uses that entry.
+- Fedora: `/etc/yum.repos.d/tenstorrent.repo` with
+  `<base URL>/rpm/fedora/<VERSION_ID>/$basearch` and `.../noarch`.
+  RHEL and CentOS use `<base URL>/rpm/el/<major version>/...`. dnf fetches the
+  signing key itself.
+
+Re-running the installer moves a system from `ppa.tenstorrent.com` to the new
+repository. It overwrites its own two files, and removes
+`/etc/apt/keyrings/tt-pkg-key.asc` when only its old entry used that key.
+Other package sources that still use `ppa.tenstorrent.com` are turned off so they
+cannot break `apt-get update` or shadow the new repository: active lines in apt
+`.list` files are commented out (other lines stay), and deb822 `.sources` or dnf
+`.repo` files whose active entries all use the old site are moved aside. A `.bak`
+copy is left next to each changed file. Entries that are already commented out
+or disabled are not touched. A `.sources` or `.repo` file that mixes the old site
+with other repositories is not changed; the installer prints a warning instead.
+
+To install from another repository with the same layout (for example a staging
+repository), set these environment variables:
+
+- `TT_INSTALLER_REPO_BASE_URL` replaces `https://dl.cloudsmith.io/public/tenstorrent/main`
+  in the paths above.
+- `TT_INSTALLER_REPO_KEY_URL` replaces the signing key URL,
+  `https://dl.cloudsmith.io/public/tenstorrent/main/gpg.A10C91B6048E337B.key`.
+  It is required when `TT_INSTALLER_REPO_BASE_URL` is set to any other address,
+  because a Cloudsmith key file name holds the key ID and cannot be derived from
+  the base URL. Without it the installer stops before it changes anything.
 
 ### Verifying release assets
 
