@@ -378,6 +378,7 @@ out=$(TT_INSTALLER_REPO_BASE_URL="${staging}" TT_INSTALLER_REPO_KEY_URL="${stagi
 # migrate_legacy_tt_repos: turn off other ppa.tenstorrent.com sources.
 # shellcheck disable=SC2317,SC2329
 sudo() { "$@"; }
+WORKDIR=$(mktemp -d)
 mroot=$(mktemp -d)
 mkdir -p "${mroot}/etc/apt/sources.list.d" "${mroot}/etc/yum.repos.d"
 legacy_deb="deb [signed-by=/etc/apt/keyrings/tt-pkg-key.asc] https://ppa.tenstorrent.com/ubuntu/ noble main"
@@ -423,8 +424,8 @@ done
 [[ "${migrate_out}" == *"Turned off ${apt_d}/legacy.sources"* ]]
 [[ "${migrate_out}" == *"Turned off ${yum_d}/tt-old.repo"* ]]
 # Mixed files are reported, not changed
-[[ "${migrate_out}" == *"${apt_d}/mixed.sources uses ppa.tenstorrent.com and other repos"* ]]
-[[ "${migrate_out}" == *"${yum_d}/mixed.repo uses ppa.tenstorrent.com and other repos"* ]]
+[[ "${migrate_out}" == *"${apt_d}/mixed.sources has active entries for ppa.tenstorrent.com and for other repositories, so the installer did not change it. apt-get update can fail"*"Remove the ppa.tenstorrent.com address from ${apt_d}/mixed.sources by hand"* ]]
+[[ "${migrate_out}" == *"${yum_d}/mixed.repo has active entries for ppa.tenstorrent.com and for other repositories, so the installer did not change it. dnf can fail"*"Remove the ppa.tenstorrent.com address from ${yum_d}/mixed.repo by hand"* ]]
 [[ "$(grep -c "Turned off" <<< "${migrate_out}")" -eq 3 ]]
 # Idempotent: a second run turns nothing off and changes no file
 snapshot() { (cd "${mroot}" && find . -type f -print0 | sort -z | xargs -0 cksum); }
@@ -433,6 +434,177 @@ migrate_out=$(migrate_legacy_tt_repos "${mroot}")
 [[ "${migrate_out}" != *"Turned off"* ]]
 [[ "$(snapshot)" = "${before}" ]]
 rm -rf -- "${mroot}"
+
+# Override values are checked before any change: http(s) URL, no blanks or control characters.
+check_src() {
+	env "$@" bash -c "INSTALLER_SOURCE_ONLY=1 source '${INSTALLER}'; tt_check_pkg_source" 2>&1
+}
+for bad in $'https://staging.example/tt\nx' "https://staging.example/a b" $'https://staging.example/\tx' "/" "-o/tmp/x" "ftp://staging.example/tt"; do
+	rc=0
+	out=$(check_src TT_INSTALLER_REPO_BASE_URL="${bad}" TT_INSTALLER_REPO_KEY_URL="${staging}/key.asc") || rc=$?
+	[[ "${rc}" -ne 0 && "${out}" == *"TT_INSTALLER_REPO_BASE_URL cannot be used: "* ]]
+	rc=0
+	out=$(check_src TT_INSTALLER_REPO_BASE_URL="${staging}" TT_INSTALLER_REPO_KEY_URL="${bad}") || rc=$?
+	[[ "${rc}" -ne 0 && "${out}" == *"TT_INSTALLER_REPO_KEY_URL cannot be used: "* ]]
+done
+rc=0
+out=$(check_src TT_INSTALLER_REPO_BASE_URL="/") || rc=$?
+[[ "${rc}" -ne 0 && "${out}" == *"it is empty after the trailing / is removed"* ]]
+out=$(check_src TT_INSTALLER_REPO_BASE_URL="https://a b" TT_INSTALLER_REPO_KEY_URL="${staging}/key.asc") || true
+[[ "${out}" == *"it has whitespace or control characters"* ]]
+out=$(check_src TT_INSTALLER_REPO_KEY_URL="-o/tmp/x") || true
+[[ "${out}" == *"it does not start with https:// or http://"* ]]
+# http:// is allowed (local mirrors), with a warning for each value
+out=$(check_src TT_INSTALLER_REPO_BASE_URL="http://mirror.local/tt" TT_INSTALLER_REPO_KEY_URL="http://mirror.local/key.asc")
+[[ "${out}" == *"TT_INSTALLER_REPO_KEY_URL uses http://, so the signing key is not protected in transit"* ]]
+[[ "${out}" == *"TT_INSTALLER_REPO_BASE_URL uses http://, so the packages are not protected in transit"* ]]
+[[ "$(check_src TT_INSTALLER_REPO_BASE_URL="${staging}" TT_INSTALLER_REPO_KEY_URL="${staging}/key.asc")" != *"not protected"* ]]
+
+# Host match: only "://ppa.tenstorrent.com" followed by "/", a blank or the end, never in a comment or a path.
+hroot=$(mktemp -d)
+printf '%s\n' "Types: deb" "URIs: https://mirror.corp/ppa.tenstorrent.com/ubuntu" "Suites: noble" > "${hroot}/path.sources"
+printf '%s\n' "Types: deb" "URIs: https://ppa.tenstorrent.com/ubuntu https://other.example/u" "Suites: noble" > "${hroot}/two.sources"
+printf '%s\n' "Types: deb" "URIs: https://ppa.tenstorrent.com/ubuntu" "  https://other.example/u" "Suites: noble" > "${hroot}/fold.sources"
+printf '%s\n' "Types: deb" "URIs: https://ppa.tenstorrent.com.other.example/u" "Suites: noble" > "${hroot}/suffix.sources"
+printf '%s\n' "Types: deb" "URIs: HTTPS://PPA.Tenstorrent.com" "Suites: noble" > "${hroot}/upper.sources"
+printf '%s\n' "[a]" "baseurl=https://ppa.tenstorrent.com/f,https://other.example/f" > "${hroot}/comma.repo"
+printf '%s\n' "[a]" "baseurl=https://ppa.tenstorrent.com/f" "  https://other.example/f" > "${hroot}/fold.repo"
+printf '%s\n' "[a]" "baseurl=https://other.example/f # ppa.tenstorrent.com" "; baseurl=https://ppa.tenstorrent.com/f" > "${hroot}/note.repo"
+[[ "$(tt_repo_file_state "${hroot}/path.sources" ppa.tenstorrent.com)" = none ]]
+[[ "$(tt_repo_file_state "${hroot}/two.sources" ppa.tenstorrent.com)" = mixed ]]
+[[ "$(tt_repo_file_state "${hroot}/fold.sources" ppa.tenstorrent.com)" = mixed ]]
+[[ "$(tt_repo_file_state "${hroot}/suffix.sources" ppa.tenstorrent.com)" = none ]]
+[[ "$(tt_repo_file_state "${hroot}/upper.sources" ppa.tenstorrent.com)" = legacy ]]
+[[ "$(tt_repo_file_state "${hroot}/comma.repo" ppa.tenstorrent.com)" = mixed ]]
+[[ "$(tt_repo_file_state "${hroot}/fold.repo" ppa.tenstorrent.com)" = mixed ]]
+[[ "$(tt_repo_file_state "${hroot}/note.repo" ppa.tenstorrent.com)" = none ]]
+comment_line="deb http://archive.ubuntu.com/ubuntu noble main # was ppa.tenstorrent.com"
+path_line="deb http://mirror.corp/ppa.tenstorrent.com/ubuntu noble main"
+comment_url_line="deb http://archive.ubuntu.com/ubuntu noble main # was https://ppa.tenstorrent.com/ubuntu"
+legacy_note="deb https://ppa.tenstorrent.com/ubuntu/ noble main # old"
+printf '%s\n' "${comment_line}" "${comment_url_line}" "${path_line}" "  ${legacy_note}" > "${hroot}/one.list"
+[[ "$(tt_comment_legacy_lines "${hroot}/one.list" ppa.tenstorrent.com)" = "$(printf '%s\n' "${comment_line}" "${comment_url_line}" \
+	"${path_line}" "# tt-installer: ppa.tenstorrent.com is replaced:   ${legacy_note}")" ]]
+# A trailing comment is not an entry for tt_active_apt_sources either
+printf '%s\n' "deb http://archive.ubuntu.com/ubuntu noble main # ${cs_url}/deb" > "${hroot}/note.list"
+[[ -z "$(tt_active_apt_sources "${cs_url}/deb" "${hroot}/note.list")" ]]
+rm -rf -- "${hroot}"
+
+# Off values: apt reads no, false, off, 0, disable, without (any case); dnf reads 0, no, false, off.
+vroot=$(mktemp -d)
+for v in no No false OFF 0 disable without; do
+	printf '%s\n' "Types: deb" "URIs: https://ppa.tenstorrent.com/ubuntu" "Suites: noble" "Enabled: ${v}" > "${vroot}/off.sources"
+	[[ "$(tt_repo_file_state "${vroot}/off.sources" ppa.tenstorrent.com)" = none ]]
+	printf '%s\n' "Types: deb" "URIs: ${cs_url}/deb/ubuntu" "Suites: noble" "Enabled: ${v}" > "${vroot}/cs.sources"
+	[[ -z "$(tt_active_apt_sources "${cs_url}/deb" "${vroot}/cs.sources")" ]]
+done
+for v in yes true 1; do
+	printf '%s\n' "Types: deb" "URIs: https://ppa.tenstorrent.com/ubuntu" "Suites: noble" "Enabled: ${v}" > "${vroot}/on.sources"
+	[[ "$(tt_repo_file_state "${vroot}/on.sources" ppa.tenstorrent.com)" = legacy ]]
+done
+for v in 0 no False off " 0"; do
+	printf '%s\n' "[a]" "baseurl=https://ppa.tenstorrent.com/f" "enabled =${v}" > "${vroot}/off.repo"
+	[[ "$(tt_repo_file_state "${vroot}/off.repo" ppa.tenstorrent.com)" = none ]]
+done
+# dnf reads "disable" as on
+for v in 1 yes disable; do
+	printf '%s\n' "[a]" "baseurl=https://ppa.tenstorrent.com/f" "enabled=${v}" > "${vroot}/on.repo"
+	[[ "$(tt_repo_file_state "${vroot}/on.repo" ppa.tenstorrent.com)" = legacy ]]
+done
+rm -rf -- "${vroot}"
+
+# Backups are never overwritten; a symlinked .list file is reported, not replaced.
+broot=$(mktemp -d)
+b_apt="${broot}/etc/apt/sources.list.d"
+b_yum="${broot}/etc/yum.repos.d"
+mkdir -p "${b_apt}" "${b_yum}"
+printf '%s\n' "${other_deb}" "${legacy_deb}" > "${broot}/etc/apt/sources.list"
+printf '%s\n' "older backup" > "${broot}/etc/apt/sources.list.bak"
+printf '%s\n' "Types: deb" "URIs: https://ppa.tenstorrent.com/ubuntu/" "Suites: noble" > "${b_apt}/legacy.sources"
+printf '%s\n' "older backup" > "${b_apt}/legacy.sources.bak"
+printf '%s\n' "older backup 1" > "${b_apt}/legacy.sources.1.bak"
+printf '%s\n' "${legacy_deb}" > "${broot}/target.list"
+ln -s "${broot}/target.list" "${b_apt}/link.list"
+migrate_out=$(migrate_legacy_tt_repos "${broot}")
+[[ "$(cat "${broot}/etc/apt/sources.list.bak")" = "older backup" ]]
+[[ "$(cat "${broot}/etc/apt/sources.list.1.bak")" = "$(printf '%s\n' "${other_deb}" "${legacy_deb}")" ]]
+[[ "${migrate_out}" == *"(backup: ${broot}/etc/apt/sources.list.1.bak)"* ]]
+[[ "$(cat "${b_apt}/legacy.sources.bak")" = "older backup" && "$(cat "${b_apt}/legacy.sources.1.bak")" = "older backup 1" ]]
+[[ ! -e "${b_apt}/legacy.sources" && "$(sed -n 2p "${b_apt}/legacy.sources.2.bak")" = "URIs: https://ppa.tenstorrent.com/ubuntu/" ]]
+[[ "${migrate_out}" == *"(moved to ${b_apt}/legacy.sources.2.bak)"* ]]
+[[ -L "${b_apt}/link.list" && "$(cat "${broot}/target.list")" = "${legacy_deb}" && ! -e "${b_apt}/link.list.bak" ]]
+[[ "${migrate_out}" == *"${b_apt}/link.list is a symbolic link and has active ppa.tenstorrent.com entries"*"apt-get update can fail"* ]]
+rm -rf -- "${broot}"
+
+# install_tt_repos, real call order: the key is checked before any file changes.
+# shellcheck disable=SC2317,SC2329
+curl() {
+	local out="" url=""
+	while [[ $# -gt 0 ]]; do
+		case "$1" in
+			-o) out="$2"; shift ;;
+			--url) url="$2"; shift ;;
+		esac
+		shift
+	done
+	echo "${url}" >> "${WORKDIR}/curl-calls"
+	case "${fake_key}" in
+		good) printf '%s\n' "-----BEGIN PGP PUBLIC KEY BLOCK-----" "" "mQGNBGk" "-----END PGP PUBLIC KEY BLOCK-----" > "${out}" ;;
+		empty) : > "${out}" ;;
+		fail) return 22 ;;
+	esac
+}
+# shellcheck disable=SC2317,SC2329
+apt_get() { :; }
+iroot=$(mktemp -d)
+i_apt="${iroot}/etc/apt/sources.list.d"
+mkdir -p "${i_apt}" "${iroot}/etc/apt/keyrings" "${iroot}/etc/yum.repos.d"
+printf '%s\n' "${legacy_deb}" > "${i_apt}/tenstorrent.list"
+printf '%s\n' "${other_deb}" "${legacy_deb}" > "${i_apt}/shared.list"
+printf '%s\n' "Types: deb" "URIs: https://ppa.tenstorrent.com/ubuntu/" "Suites: noble" > "${i_apt}/old.sources"
+printf '%s\n' "[tt-old]" "baseurl=https://ppa.tenstorrent.com/fedora" > "${iroot}/etc/yum.repos.d/tt-old.repo"
+: > "${iroot}/etc/apt/keyrings/tt-pkg-key.asc"
+isnap() { (cd "${iroot}" && find . -print0 | sort -z | xargs -0 ls -ld --time-style=+ | awk '{ print $1, $5, $NF }'
+	find . -type f -print0 | sort -z | xargs -0 cksum); }
+before=$(isnap)
+for distro in ubuntu fedora; do
+	for fake_key in empty fail; do
+		rc=0
+		out=$(DISTRO_ID="${distro}" VERSION_CODENAME=noble VERSION_ID=43 install_tt_repos "${iroot}" 2>&1) || rc=$?
+		[[ "${rc}" -ne 0 && "${out}" == *"Could not download a valid signing key from ${cs_key}. No package source or key file was changed."* ]]
+		[[ "${out}" != *"Turned off"* ]]
+		[[ "$(isnap)" = "${before}" ]]
+	done
+done
+[[ "$(sort -u "${WORKDIR}/curl-calls")" = "${cs_key}" ]]
+# A good key: old sources turned off, new source written, the unused old key removed
+fake_key=good
+out=$(DISTRO_ID=ubuntu VERSION_CODENAME=noble install_tt_repos "${iroot}" 2>&1)
+[[ "$(cat "${i_apt}/tenstorrent.list")" = "${cs_deb}/ubuntu noble main" ]]
+tt_key_file_ok "${iroot}/etc/apt/keyrings/tenstorrent-main.asc"
+[[ "$(active "${i_apt}/shared.list")" = "${other_deb}" && -f "${i_apt}/shared.list.bak" ]]
+[[ ! -e "${i_apt}/old.sources" && -f "${i_apt}/old.sources.bak" ]]
+[[ ! -e "${iroot}/etc/apt/keyrings/tt-pkg-key.asc" ]]
+[[ "${out}" == *"Removing the unused ppa.tenstorrent.com key"* ]]
+# The old key stays while another active source still uses it
+printf '%s\n' "${legacy_deb}" > "${i_apt}/tenstorrent.list"
+printf '%s\n' "deb [signed-by=/etc/apt/keyrings/tt-pkg-key.asc] https://other.example/u noble main" > "${i_apt}/keyuser.list"
+: > "${iroot}/etc/apt/keyrings/tt-pkg-key.asc"
+out=$(DISTRO_ID=ubuntu VERSION_CODENAME=noble install_tt_repos "${iroot}" 2>&1)
+[[ -f "${iroot}/etc/apt/keyrings/tt-pkg-key.asc" && "${out}" != *"Removing the unused"* ]]
+# Another file already has the repo: no key download, no second source
+rm -f "${i_apt}/keyuser.list" "${WORKDIR}/curl-calls"
+printf '%s\n' "${cs_deb}/ubuntu noble main" > "${i_apt}/tenstorrent-main.list"
+fake_key=fail
+out=$(DISTRO_ID=ubuntu VERSION_CODENAME=noble install_tt_repos "${iroot}" 2>&1)
+[[ ! -e "${WORKDIR}/curl-calls" && ! -e "${i_apt}/tenstorrent.list" ]]
+[[ "${out}" == *"already set up in: ${i_apt}/tenstorrent-main.list"* ]]
+# dnf: a good key writes tenstorrent.repo
+fake_key=good
+DISTRO_ID=fedora VERSION_ID=43 install_tt_repos "${iroot}" > /dev/null 2>&1
+[[ "$(grep -c "^baseurl=${cs_url}/rpm/fedora/43/" "${iroot}/etc/yum.repos.d/tenstorrent.repo")" -eq 2 ]]
+rm -rf -- "${iroot}" "${WORKDIR}"
+unset -f curl apt_get isnap check_src
 unset -f sudo active snapshot src_vars
 
 echo -e "\033[0;32mTests passed!\033[0m"
