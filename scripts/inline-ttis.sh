@@ -10,6 +10,11 @@
 # placeholder line (emitted from install.m4) with the body of ttis.sh between its
 # `# >>> TTIS_INLINE_BEGIN <<<` / `# >>> TTIS_INLINE_END <<<` markers.
 #
+# Linux limits one argument to 128 KiB, so that command fails with "Argument list
+# too long" once install.sh is larger. To save room, the comment lines of
+# install.m4 are left out, apart from the header and the lines for shellcheck
+# and argbash.
+#
 # Usage: scripts/inline-ttis.sh <install.sh> <ttis.sh>
 set -euo pipefail
 
@@ -55,6 +60,15 @@ awk -v ph="${PLACEHOLDER}" -v bf="${body_file}" '
 		print "# --- end inlined ttis.sh ---"
 		next
 	}
+	# The code starts below the argbash parser. In a here-document, such as the text
+	# of a wrapper script, a line with # is no comment: word holds its end marker.
+	/^# \[ <--/ { code = 1 }
+	!word && !/^[[:space:]]*#/ && match($0, /(^|[^<])<<-? *["\047\\]?[A-Za-z_][A-Za-z_0-9]*/) {
+		word = substr($0, RSTART, RLENGTH)
+		sub(/^[^<]*<<-? *["\047\\]?/, "", word)
+	}
+	word && $0 ~ "^\t*" word "\047?$" { word = "" }
+	code && !word && /^[[:space:]]*#/ && !/# shellcheck|[Aa]rgbash/ { next }
 	{ print }
 ' "${INSTALL_SH}" > "${out_file}"
 
