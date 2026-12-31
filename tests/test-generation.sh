@@ -33,6 +33,25 @@ for fn in normalize_options resolve_base_packages build_package_registry \
 	grep -qE "^${fn}\(\)" "${INSTALLER}" || fail "planning function ${fn} missing"
 done
 
+# README.md runs install.sh as one argument: bash -c "$(curl ...)". Linux limits
+# an argument to 128 KiB. Stop some way before that, so there is time to react.
+[[ "$(wc -c < "${INSTALLER}")" -lt 127000 ]] || fail "install.sh gets too large for bash -c; the limit is 131071 bytes"
+bash -c "$(cat "${INSTALLER}")" install.sh --version > /dev/null || fail "install.sh does not run through bash -c"
+
+# The build leaves out comment lines. bash prints code without its comments, so it
+# has to print the same for install.m4 and install.sh, ttis.sh and the version aside.
+# Before 5.2, bash prints the comments inside $( ) too, so it cannot be used for this.
+code_of() {
+	tr -d '\r' < "$1" | sed -n '/^# \[ <--/,/^# \] <--/p' \
+		| sed '/^# --- begin inlined/,/^# --- end inlined/d; s/INSTALLER_VERSION=".*"/INSTALLER_VERSION=/' > "${tmp_root}/code"
+	bash --pretty-print "${tmp_root}/code" | grep . # it may print an empty line for a comment
+}
+if [[ "${BASH_VERSINFO[0]}${BASH_VERSINFO[1]}" -ge 52 ]]; then
+	code_of "${ROOT}/install.m4" > "${tmp_root}/m4.code" || fail "bash cannot read the code in install.m4"
+	diff "${tmp_root}/m4.code" <(code_of "${INSTALLER}") \
+		|| fail "the code in install.sh differs from install.m4; the build drops lines that start with #, also in a quoted text"
+fi
+
 # Inlining round-trip: the body inlined into install.sh must match the
 # TTIS_INLINE_BEGIN/END section of ttis.sh, modulo CRLF normalization.
 tr -d '\r' < "${TTIS}" | awk '
